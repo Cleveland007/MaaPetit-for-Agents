@@ -1135,9 +1135,20 @@ class RemoteHostBackend:
         if need_connect:
             ctrl_payload = self._build_controller_payload(interface, ctrl, hwnd_val)
             self._request("POST", f"/api/maa/instances/{encoded_id}/connect", ctrl_payload)
+        did_load_resource = False
         if not inst_state.get("resource_loaded"):
             res_paths = ["./resource"]
             self._request("POST", f"/api/maa/instances/{encoded_id}/resource/load", {"paths": res_paths})
+            did_load_resource = True
+
+        if need_connect or did_load_resource:
+            ready_deadline = time.monotonic() + 10.0
+            while time.monotonic() < ready_deadline and not stop_flag.is_set():
+                st_now = self._request("GET", "/api/maa/state") or {}
+                inst_now = (st_now.get("instances") or {}).get(instance_id) or {}
+                if inst_now.get("connected") and inst_now.get("resource_loaded"):
+                    break
+                time.sleep(0.25)
 
         tasks_payload: list[dict[str, Any]] = []
         selected_id_map: dict[str, dict[str, Any]] = {}
@@ -1171,7 +1182,22 @@ class RemoteHostBackend:
             "controller_info": {"name": ctrl["name"], "type": ctrl.get("type")},
         }
         emit({"event": "plan_started", "backend": "host", "instance_id": instance_id, "tasks_total": len(tasks_payload)})
-        start_resp = self._request("POST", f"/api/maa/instances/{encoded_id}/tasks/start", start_body) or {}
+        start_resp: dict[str, Any] = {}
+        for attempt in range(8):
+            try:
+                start_resp = self._request("POST", f"/api/maa/instances/{encoded_id}/tasks/start", start_body) or {}
+                break
+            except CliError as exc:
+                # MaaPetit host's resource/load is asynchronous; retry briefly while post_bundle finishes.
+                if (
+                    attempt < 7
+                    and not stop_flag.is_set()
+                    and exc.code == "host_http_error"
+                    and "Tasker not properly initialized" in str(exc)
+                ):
+                    time.sleep(0.5)
+                    continue
+                raise
         task_ids = start_resp.get("taskIds", [])
 
         timed_out = False
