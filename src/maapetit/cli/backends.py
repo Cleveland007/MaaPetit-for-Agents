@@ -165,6 +165,7 @@ def _import_all_agent_modules() -> None:
     import maapetit.agent.action.portable_appliance  # noqa: F401
     import maapetit.agent.action.shop_bulk_buy  # noqa: F401
     import maapetit.agent.action.start_game  # noqa: F401
+    import maapetit.agent.action.tree_chopping  # noqa: F401
     import maapetit.agent.recognition.ui_template  # noqa: F401
 
 
@@ -336,11 +337,34 @@ class LocalMaafwBackend:
     ) -> dict[str, Any]:
         pretask_meta = task_item.get("pretask") or {}
         args = list(pretask_meta.get("args") or [])
-        cmd = [sys.executable, *args]
+        src_dir = self.root / "src"
+        env = os.environ.copy()
+        env["MAAPETIT_ROOT"] = str(self.root)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        if src_dir.is_dir():
+            existing_pp = env.get("PYTHONPATH", "")
+            parts = [p for p in existing_pp.split(os.pathsep) if p]
+            if str(src_dir) not in parts:
+                env["PYTHONPATH"] = os.pathsep.join([str(src_dir), *parts])
+            if len(args) >= 2 and args[0] == "-m":
+                mod_name = args[1]
+                rest_args = args[2:]
+                boot = (
+                    "import os,runpy,sys; "
+                    "sys.path.insert(0, os.path.join(os.environ['MAAPETIT_ROOT'], 'src')); "
+                    f"runpy.run_module({mod_name!r}, run_name='__main__')"
+                )
+                cmd = [sys.executable, "-u", "-c", boot, *rest_args]
+            else:
+                cmd = [sys.executable, *args]
+        else:
+            cmd = [sys.executable, *args]
         t0 = time.monotonic()
         proc = subprocess.Popen(
             cmd,
             cwd=str(self.root),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -449,6 +473,11 @@ class LocalMaafwBackend:
 
                     if binary_dir:
                         Library.open(binary_dir)
+                    # Lock Library into framework mode before importing AgentServer via
+                    # maapetit.agent.registration (otherwise AgentServer's import-time
+                    # Library.open(..., agent_server=True) flips Library._is_agent_server
+                    # and breaks Resource ctypes argtypes with OverflowError on 64-bit handles).
+                    Library.version()
 
                     log_dir = self.root / "debug" / "cli"
                     log_dir.mkdir(parents=True, exist_ok=True)
@@ -852,6 +881,175 @@ class RemoteHostBackend:
             return payload
         raise CliError(f"unsupported remote controller type: {ctrl_type}", code="unsupported_controller")
 
+    @staticmethod
+    def _resolve_start_game_executable(root: Path, configured_path: str = "") -> Path | None:
+        """Locate PetitPlanet.exe (preferred for headless/host launch) or miHoYo launcher.exe."""
+        def _prefer_game_exe(candidate: Path) -> Path | None:
+            if candidate.is_file():
+                name_low = candidate.name.lower()
+                if name_low == "petitplanet.exe":
+                    return candidate.resolve()
+                if name_low in ("launcher.exe", "hyp.exe"):
+                    for rel in (
+                        Path("games/PetitPlanet Game/PetitPlanet.exe"),
+                        Path("../games/PetitPlanet Game/PetitPlanet.exe"),
+                    ):
+                        game_exe = (candidate.parent / rel).resolve()
+                        if game_exe.is_file():
+                            return game_exe
+                    return candidate.resolve()
+            if candidate.is_dir():
+                for rel in (
+                    Path("PetitPlanet.exe"),
+                    Path("games/PetitPlanet Game/PetitPlanet.exe"),
+                    Path("launcher.exe"),
+                ):
+                    p = (candidate / rel).resolve()
+                    if p.is_file():
+                        return p
+            return None
+
+        if configured_path and configured_path.strip():
+            raw_path = Path(os.path.expandvars(configured_path.strip().strip('"'))).expanduser()
+            found = _prefer_game_exe(raw_path)
+            if found is not None:
+                return found
+
+        if os.name == "nt":
+            try:
+                import winreg
+
+                for subkey, value_name in (
+                    (r"Software\miHoYo\HYP\1_1\hyg_cn", "GameInstallPath"),
+                    (r"Software\miHoYo\HYP\1_1", "InstallPath"),
+                    (r"Software\PetitPlanet Launcher", ""),
+                ):
+                    try:
+                        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as key:
+                            raw = winreg.QueryValueEx(key, value_name)[0]
+                            if not raw:
+                                continue
+                            folder = Path(str(raw))
+                            for base in (folder, *folder.parents[:2]):
+                                found = _prefer_game_exe(base)
+                                if found is not None:
+                                    return found
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+
+            config_path = Path(os.environ.get("LOCALAPPDATA", "")) / "PetitPlanet Launcher" / "config.ini"
+            if config_path.is_file():
+                import configparser
+
+                cfg = configparser.ConfigParser(interpolation=None)
+                try:
+                    cfg.read(config_path, encoding="utf-8-sig")
+                    game_dir = cfg.get("Download", "gameDir", fallback="").strip().strip('"')
+                    if game_dir:
+                        found = _prefer_game_exe(Path(game_dir))
+                        if found is not None:
+                            return found
+                except Exception:
+                    pass
+
+        for candidate_dir in (
+            root.parent / "miHoYo Launcher",
+            root.parent / "PetitPlanet Game",
+        ):
+            found = _prefer_game_exe(candidate_dir)
+            if found is not None:
+                return found
+        return None
+
+    def _ensure_game_window_for_start_game(
+        self,
+        root: Path,
+        interface: dict[str, Any],
+        ctrl: dict[str, Any],
+        start_item: dict[str, Any],
+        *,
+        deadline: float | None,
+        stop_flag: threading.Event,
+        emit: EventCallback,
+    ) -> bool:
+        """Ensure the game window is running on the host before submitting MaaPetit_StartGame.
+
+        Returns True if a new game process was launched (caller should reconnect to the fresh HWND).
+        """
+        if ctrl.get("type") != "Win32":
+            return False
+        existing = self.discover_windows(interface, controller_name=ctrl["name"]).get("windows", [])
+        if existing:
+            return False
+
+        opts = start_item.get("options") or {}
+        prog_opt = opts.get("StartGameProgram")
+        configured_path = ""
+        if isinstance(prog_opt, dict):
+            configured_path = str(prog_opt.get("path") or "")
+        elif isinstance(prog_opt, str):
+            configured_path = prog_opt
+
+        timeout_opt = opts.get("StartGameTimeout")
+        launch_timeout = 120.0
+        if isinstance(timeout_opt, dict) and timeout_opt.get("seconds"):
+            try:
+                launch_timeout = max(30.0, min(900.0, float(timeout_opt["seconds"])))
+            except (TypeError, ValueError):
+                pass
+
+        exe = self._resolve_start_game_executable(root, configured_path)
+        if exe is None:
+            raise CliError(
+                "未找到《星布谷地》游戏程序（PetitPlanet.exe）或米哈游启动器（launcher.exe），"
+                "请通过 StartGameProgram.path 指定路径。",
+                code="game_executable_not_found",
+            )
+
+        emit({"event": "start_game_launching", "executable": str(exe)})
+        launch_cmd = [str(exe)]
+        if exe.name.lower() in ("launcher.exe", "hyp.exe"):
+            launch_cmd.append("--game=hyg_cn")
+
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(exe.parent),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            base_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+            try:
+                proc = subprocess.Popen(launch_cmd, creationflags=base_flags | breakaway, **popen_kwargs)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 5:
+                    proc = subprocess.Popen(launch_cmd, creationflags=base_flags, **popen_kwargs)
+                else:
+                    raise CliError(f"failed to launch {exe}: {exc}", code="launch_failed") from exc
+        else:
+            proc = subprocess.Popen(launch_cmd, start_new_session=True, **popen_kwargs)
+        setattr(proc, "_child_created", False)
+
+        wait_until = time.monotonic() + launch_timeout
+        if deadline is not None:
+            wait_until = min(wait_until, deadline)
+        while time.monotonic() < wait_until:
+            if stop_flag.is_set():
+                raise CliError("cancelled while waiting for game window", code="cancelled")
+            found = self.discover_windows(interface, controller_name=ctrl["name"]).get("windows", [])
+            if found:
+                emit({"event": "start_game_window_ready", "handle": found[0].get("handle")})
+                time.sleep(2.0)
+                return True
+            time.sleep(1.0)
+        raise CliError(
+            f"已启动 {exe.name}，但在 {int(launch_timeout)}s 内未检测到《星布谷地》游戏窗口。",
+            code="window_not_found",
+        )
+
     def run_plan(
         self,
         root: Path,
@@ -873,10 +1071,68 @@ class RemoteHostBackend:
         encoded_id = urllib.parse.quote(instance_id, safe="")
         hwnd_val = _parse_window_selector(window_selector)
 
+        plan_tasks = list(plan.get("tasks") or [])
+
+        # If the plan only asks to close the game and no game window is currently running, succeed cleanly.
+        if (
+            ctrl.get("type") == "Win32"
+            and plan_tasks
+            and all(t.get("name") == "close_game" for t in plan_tasks)
+            and not self.discover_windows(interface, controller_name=ctrl["name"]).get("windows", [])
+        ):
+            elapsed = round(time.monotonic() - started_monotonic, 3)
+            emit({"event": "plan_finished", "status": "completed", "elapsed_s": elapsed})
+            return {
+                "ok": True,
+                "status": "completed",
+                "summary": f"completed: {len(plan_tasks)}/{len(plan_tasks)} tasks in {elapsed}s (close_game: already closed)",
+                "backend": "host",
+                "host": self.base_url,
+                "instance_id": instance_id,
+                "task_ids": [],
+                "elapsed_s": elapsed,
+                "plan_sha256": plan.get("plan_sha256"),
+                "tasks_total": len(plan_tasks),
+                "tasks_completed": len(plan_tasks),
+                "results": [
+                    {
+                        "name": t["name"],
+                        "entry": t.get("entry"),
+                        "status": "succeeded",
+                        "note": "game window not running",
+                    }
+                    for t in plan_tasks
+                ],
+            }
+
+        # Launch game process on demand when start_game pretask is present.
+        launched_new_window = False
+        for item in plan_tasks:
+            if item.get("is_pretask") and item.get("entry") == "MaaPetit_StartGame":
+                launched_new_window = self._ensure_game_window_for_start_game(
+                    root,
+                    interface,
+                    ctrl,
+                    item,
+                    deadline=deadline,
+                    stop_flag=stop_flag,
+                    emit=emit,
+                )
+                break
+
         state = self._request("GET", "/api/maa/state") or {}
         inst_state = (state.get("instances") or {}).get(instance_id) or {}
 
-        if not inst_state.get("connected"):
+        # Reconnect when not connected OR when a fresh game window was just launched (or handle changed).
+        need_connect = (not inst_state.get("connected")) or launched_new_window
+        if not need_connect and ctrl.get("type") == "Win32":
+            found_now = self.discover_windows(interface, controller_name=ctrl["name"]).get("windows", [])
+            live_hwnds = {int(w["handle"]) for w in found_now if "handle" in w}
+            cur_hwnd = (inst_state.get("controller") or {}).get("handle")
+            if live_hwnds and cur_hwnd is not None and int(cur_hwnd) not in live_hwnds:
+                need_connect = True
+
+        if need_connect:
             ctrl_payload = self._build_controller_payload(interface, ctrl, hwnd_val)
             self._request("POST", f"/api/maa/instances/{encoded_id}/connect", ctrl_payload)
         if not inst_state.get("resource_loaded"):
@@ -885,8 +1141,8 @@ class RemoteHostBackend:
 
         tasks_payload: list[dict[str, Any]] = []
         selected_id_map: dict[str, dict[str, Any]] = {}
-        for idx, item in enumerate(plan.get("tasks") or []):
-            if item.get("is_pretask"):
+        for idx, item in enumerate(plan_tasks):
+            if not item.get("entry"):
                 continue
             sel_id = f"cli-{idx}-{item['name']}"
             selected_id_map[sel_id] = item

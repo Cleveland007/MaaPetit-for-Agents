@@ -664,8 +664,27 @@ def compile_task_override(
                 )
         normalized_global[k] = normalize_option_value(k, all_options[k], v)
 
+    effective_task_options = dict(task_options or {})
+    if "AutoCook_CustomRounds" in allowed_task_set:
+        if "AutoCook_MaxRounds" in effective_task_options:
+            raw_mr = effective_task_options["AutoCook_MaxRounds"]
+            if not isinstance(raw_mr, bool) and isinstance(raw_mr, (str, int)):
+                mr_str = str(raw_mr).strip()
+                preset_cases = {
+                    c["name"]
+                    for c in (all_options.get("AutoCook_MaxRounds", {}).get("cases") or [])
+                    if isinstance(c, dict) and "name" in c
+                }
+                if mr_str == "0":
+                    effective_task_options["AutoCook_MaxRounds"] = "unlimited"
+                elif mr_str.isdigit() and mr_str not in preset_cases:
+                    effective_task_options["AutoCook_MaxRounds"] = "custom"
+                    effective_task_options.setdefault("AutoCook_CustomRounds", {"custom_rounds": mr_str})
+        elif "AutoCook_CustomRounds" in effective_task_options:
+            effective_task_options["AutoCook_MaxRounds"] = "custom"
+
     normalized_task: dict[str, dict[str, Any]] = {}
-    for k, v in (task_options or {}).items():
+    for k, v in effective_task_options.items():
         if k not in allowed_task_set:
             raise CliError(
                 f"option '{k}' is not valid for task '{task_def['name']}'",

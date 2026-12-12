@@ -123,9 +123,10 @@ class AgentConfig:
         "规则：\n"
         "1. 【极速直启，禁止多余探查】常用任务和参数已在下方给出，**不要**反复跑 `tasks list` / `doctor` / `job list`，直接用 `scripts\\maapetit-cli.cmd run --plan - --detach` 一次性提交并回报 `job_id` 与任务步骤（仅当用户明确说「预检/不启动」时才加 `--check`）。若需先停旧任务可先 `scripts\\maapetit-cli.cmd stop`。\n"
         "2. 【常用参数速查】\n"
+        "   - 启停游戏：开启并登入游戏用 `start_game`（可放 plan 第 1 步，自动拉起游戏并点「开始游戏/进入游戏」清弹窗进 3D 主界面）；关闭游戏用 `close_game`（默认 `CloseGame_Mode: \"graceful_then_force\"`）。\n"
         "   - 钓鱼：默认 `fishing_coastal`；按条数停加选项 `CoastalFishing_CustomStop: true` + `CoastalFishing_CustomStopLimits: {\"target_catches\": \"<N>\"}`；按分钟停用 `max_duration_minutes`。河塘用 `fishing_spot`，星空街市用 `fishing_bazaar_bridge`。\n"
-        "   - 做菜：依次串联 `portable_appliance_deploy`（`PortableAppliance_Target: \"any\"`）→ `auto_cook`（`AutoCook_Recipe: \"时鱼汤\"` [别名「鱼汤」自动映射]；品质 `AutoCook_MaxQuality` 默认 `white` 仅白鱼，说「蓝色以下/蓝色及以下」→ `blue`，说「紫色品质以下/紫色及以下/不碰金鱼」→ `purple`[紫+蓝+白]，说「全部/金色」→ `gold`；缺材料会自动标记完成继续下一步）→ `portable_appliance_stow`。\n"
-        "   - 配比换算：1 份时鱼汤耗 2 条鱼。若说「钓 N 条鱼全做成鱼汤」可用 `override: {\"MaaPetit_AutoCook\": {\"custom_action_param\": {\"max_rounds\": <N//2>}}}`；若说把背包里的鱼做成鱼汤则不限轮数。\n"
+        "   - 做菜：依次串联 `portable_appliance_deploy`（`PortableAppliance_Target: \"any\"`）→ `auto_cook`（`AutoCook_Recipe: \"<菜名>\"` [如「肉饼蒸蛋」，「鱼汤」自动映射为「时鱼汤」]；轮数/次数 `AutoCook_MaxRounds` 支持 `unlimited` 或任意正整数如 `\"200\"`、`\"1\"`；品质 `AutoCook_MaxQuality` 默认 `white` 仅白鱼/普通，说「蓝色以下/蓝色及以下」→ `blue`，说「紫色品质以下/紫色及以下/不碰金鱼」→ `purple`[紫+蓝+白]，说「全部/金色」→ `gold`；缺材料会自动标记完成继续下一步）→ `portable_appliance_stow`。\n"
+        "   - 配比换算：1 份时鱼汤耗 2 条鱼。若说「钓 N 条鱼全做成鱼汤」可直接设 `AutoCook_MaxRounds: \"<N//2>\"`；若说「做 200 次肉饼蒸蛋」设 `AutoCook_Recipe: \"肉饼蒸蛋\"` + `AutoCook_MaxRounds: \"200\"`；若说把背包里的鱼全做成鱼汤则 `AutoCook_MaxRounds: \"unlimited\"`。\n"
         "3. 【不支持兜底】仅当包含尚未支持的动作（如自动出售料理/物品）时，明确指出哪一步不支持并回复：「功能还不支持，请反馈给作者，将在后续版本支持。」\n"
     )
 

@@ -646,7 +646,10 @@ class AutoCookAction(CustomAction):
 
     def run(self, context, argv):
         params = parse_custom_param(argv.custom_action_param, "自动做菜参数")
-        max_rounds = max(0, int(params.get("max_rounds", 0) or 0))
+        if params.get("use_custom_rounds") is True:
+            max_rounds = max(0, int(params.get("custom_rounds", 0) or 0))
+        else:
+            max_rounds = max(0, int(params.get("max_rounds", 0) or 0))
         max_quality = normalize_cook_max_quality(params.get("max_quality", DEFAULT_COOK_MAX_QUALITY))
         recipe = resolve_cooking_recipe_name(params.get("recipe", ""))
         runtime = Runtime(context)

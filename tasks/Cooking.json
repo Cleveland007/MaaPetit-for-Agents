@@ -64,7 +64,8 @@
           "pipeline_override": {
             "MaaPetit_AutoCook": {
               "custom_action_param": {
-                "max_rounds": 0
+                "max_rounds": 0,
+                "use_custom_rounds": false
               }
             }
           }
@@ -75,7 +76,8 @@
           "pipeline_override": {
             "MaaPetit_AutoCook": {
               "custom_action_param": {
-                "max_rounds": 5
+                "max_rounds": 5,
+                "use_custom_rounds": false
               }
             }
           }
@@ -86,7 +88,8 @@
           "pipeline_override": {
             "MaaPetit_AutoCook": {
               "custom_action_param": {
-                "max_rounds": 10
+                "max_rounds": 10,
+                "use_custom_rounds": false
               }
             }
           }
@@ -97,7 +100,8 @@
           "pipeline_override": {
             "MaaPetit_AutoCook": {
               "custom_action_param": {
-                "max_rounds": 20
+                "max_rounds": 20,
+                "use_custom_rounds": false
               }
             }
           }
@@ -108,12 +112,51 @@
           "pipeline_override": {
             "MaaPetit_AutoCook": {
               "custom_action_param": {
-                "max_rounds": 50
+                "max_rounds": 50,
+                "use_custom_rounds": false
+              }
+            }
+          }
+        },
+        {
+          "name": "custom",
+          "label": "$option.AutoCook_MaxRounds.case.custom",
+          "option": [
+            "AutoCook_CustomRounds"
+          ],
+          "pipeline_override": {
+            "MaaPetit_AutoCook": {
+              "custom_action_param": {
+                "use_custom_rounds": true
               }
             }
           }
         }
       ]
+    },
+    "AutoCook_CustomRounds": {
+      "type": "input",
+      "label": "$option.AutoCook_CustomRounds.label",
+      "description": "$option.AutoCook_CustomRounds.description",
+      "inputs": [
+        {
+          "name": "custom_rounds",
+          "label": "$option.AutoCook_CustomRounds.input.custom_rounds.label",
+          "description": "$option.AutoCook_CustomRounds.input.custom_rounds.description",
+          "default": "100",
+          "placeholder": "200",
+          "pipeline_type": "int",
+          "verify": "^[1-9][0-9]{0,3}$",
+          "pattern_msg": "$option.AutoCook_CustomRounds.input.custom_rounds.pattern_msg"
+        }
+      ],
+      "pipeline_override": {
+        "MaaPetit_AutoCook": {
+          "custom_action_param": {
+            "custom_rounds": "{custom_rounds}"
+          }
+        }
+      }
     },
     "AutoCook_Recipe": {
       "type": "input",

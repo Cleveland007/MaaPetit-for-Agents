@@ -132,3 +132,118 @@ def test_auto_cook_defaults_to_white_and_succeeds_when_ingredients_missing() -> 
     assert res.succeeded is True
     assert res.stop_reason == "ingredients_exhausted"
     assert res.rounds == 0
+
+
+def test_auto_cook_custom_rounds_compilation_and_shorthand() -> None:
+    root = Path(__file__).resolve().parents[1]
+    iface = load_project_interface(root)
+
+    # Shorthand integer (e.g. "做两百次肉饼蒸蛋")
+    p_short = compile_plan(
+        root,
+        iface,
+        plan_spec={
+            "tasks": [
+                {
+                    "name": "auto_cook",
+                    "options": {
+                        "AutoCook_Recipe": "肉饼蒸蛋",
+                        "AutoCook_MaxRounds": "200",
+                    },
+                }
+            ]
+        },
+    )
+    # Explicit custom option
+    p_explicit = compile_plan(
+        root,
+        iface,
+        plan_spec={
+            "tasks": [
+                {
+                    "name": "auto_cook",
+                    "options": {
+                        "AutoCook_Recipe": "肉饼蒸蛋",
+                        "AutoCook_MaxRounds": "custom",
+                        "AutoCook_CustomRounds": {"custom_rounds": "200"},
+                    },
+                }
+            ]
+        },
+    )
+    assert p_short["plan_sha256"] == p_explicit["plan_sha256"]
+    param = p_short["tasks"][0]["pipeline_override"]["MaaPetit_AutoCook"]["custom_action_param"]
+    assert param["recipe"] == "肉饼蒸蛋"
+    assert param["use_custom_rounds"] is True
+    assert param["custom_rounds"] == 200
+
+    # Zero maps cleanly to unlimited
+    p_zero = compile_plan(
+        root,
+        iface,
+        plan_spec={"tasks": [{"name": "auto_cook", "options": {"AutoCook_MaxRounds": "0"}}]},
+    )
+    param_z = p_zero["tasks"][0]["pipeline_override"]["MaaPetit_AutoCook"]["custom_action_param"]
+    assert param_z["use_custom_rounds"] is False
+    assert param_z["max_rounds"] == 0
+
+
+def test_remote_host_start_game_and_close_game_already_closed() -> None:
+    from unittest import mock
+    from maapetit.cli.backends import RemoteHostBackend
+
+    root = Path(__file__).resolve().parents[1]
+    iface = load_project_interface(root)
+
+    # 1. close_game when no game window exists should succeed cleanly
+    close_plan = compile_plan(root, iface, task_names=["close_game"])
+    backend = RemoteHostBackend("http://127.0.0.1:12701")
+    with mock.patch.object(backend, "discover_windows", return_value={"windows": []}):
+        res = backend.run_plan(root, iface, close_plan)
+    assert res["ok"] is True
+    assert res["status"] == "completed"
+    assert res["results"][0]["name"] == "close_game"
+
+    # 2. start_game on remote host must submit MaaPetit_StartGame (not skip as pretask)
+    start_plan = compile_plan(root, iface, task_names=["start_game", "close_game"])
+    requests_made: list[tuple[str, str, Any]] = []
+
+    def _fake_request(method: str, path: str, body: Any = None):
+        requests_made.append((method, path, body))
+        if path == "/api/maa/state":
+            # First call before start: not connected; second call after start: Succeeded
+            started = any(p.endswith("/tasks/start") for _, p, _ in requests_made)
+            if not started:
+                return {"instances": {"cli": {"connected": False, "resource_loaded": False}}}
+            return {
+                "instances": {
+                    "cli": {
+                        "connected": True,
+                        "resource_loaded": True,
+                        "is_running": False,
+                        "task_run_state": {
+                            "overall_status": "Succeeded",
+                            "statuses": {
+                                "cli-0-pretask:start_game": "succeeded",
+                                "cli-1-close_game": "succeeded",
+                            },
+                        },
+                    }
+                }
+            }
+        if path.endswith("/tasks/start"):
+            return {"taskIds": [101, 102]}
+        return {"ok": True}
+
+    with mock.patch.object(
+        backend,
+        "discover_windows",
+        return_value={"windows": [{"handle": 12345, "window_name": "星布谷地", "class_name": "UnityWndClass"}]},
+    ), mock.patch.object(backend, "_request", side_effect=_fake_request):
+        res2 = backend.run_plan(root, iface, start_plan)
+
+    assert res2["ok"] is True
+    start_calls = [b for _, p, b in requests_made if p.endswith("/tasks/start")]
+    assert len(start_calls) == 1
+    submitted_entries = [t["entry"] for t in start_calls[0]["tasks"]]
+    assert submitted_entries == ["MaaPetit_StartGame", "MaaPetit_CloseGame"]

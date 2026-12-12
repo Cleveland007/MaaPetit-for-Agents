@@ -3137,7 +3137,6 @@ def dismiss_fishing_blocking_popup(
             same_overlay_attempts = 0
 
         if same_overlay_attempts == 0:
-        if same_overlay_attempts == 0:
             runtime.click(*BLOCKING_DISMISS_POINT, post_delay=0.55, hold_alt=False)
             # Monthly-card / daily-reset popups often need a follow-up wakeup tap to advance card flip / reward fade.
             if kind == "monthly_card" and not getattr(runtime, "stopped", False):

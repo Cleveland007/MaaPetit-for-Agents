@@ -1,5 +1,7 @@
 # AGENTS.md
 
+> 若工作区存在本机 [AGENTS.local.md](AGENTS.local.md)（gitignored），请一并读取并遵循其中的本机宿主、CLI 与 Orca 调度约定。
+
 MaaPetit 仓库的公开开发参考（面向协作者与 Coding Agent）。
 
 ## 目录结构
