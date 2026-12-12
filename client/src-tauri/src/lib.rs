@@ -249,6 +249,23 @@ pub fn run() {
                         stats.freed_bytes
                     );
                 }
+
+                // 异步执行一次日志分区容量兜底裁剪，不阻塞主窗口创建，也不受前端常驻辅助或自动启动任务状态影响
+                let startup_cleanup_dir = data_dir.clone();
+                std::thread::spawn(move || {
+                    let log_stats = commands::storage_cleanup::enforce_log_size_budgets_at(
+                        &startup_cleanup_dir,
+                        None,
+                        std::time::SystemTime::now(),
+                    );
+                    if log_stats.deleted_files > 0 {
+                        log::info!(
+                            "Startup log budget cleanup: {} files deleted, {} bytes freed",
+                            log_stats.deleted_files,
+                            log_stats.freed_bytes
+                        );
+                    }
+                });
             }
 
             // 显式创建主窗口并指定便携数据目录，避免 Tauri 在 Windows 下回退创建
@@ -310,6 +327,8 @@ pub fn run() {
             commands::aggregator::aggregator_cache_status,
             commands::aggregator::aggregator_clear_cache,
             commands::account_state::get_account_state,
+            commands::redeem_codes::get_redeem_codes_state,
+            commands::redeem_codes::set_redeem_code_status,
             commands::fishing_stats::get_fishing_stats,
             commands::fishing_stats::clear_fishing_stats,
             commands::fishing_overlay::sync_fishing_overlay,
@@ -318,6 +337,14 @@ pub fn run() {
             commands::fishing_overlay::fishing_overlay_begin_drag,
             commands::fishing_overlay::fishing_overlay_finish_drag,
             commands::fishing_overlay::fishing_overlay_focus_game,
+            commands::debug_overlay::sync_debug_overlay,
+            commands::debug_overlay::set_debug_overlay_size,
+            commands::debug_overlay::debug_overlay_drag_start,
+            commands::debug_overlay::debug_overlay_drag_end,
+            commands::debug_overlay::get_debug_overlay_options,
+            commands::debug_overlay::get_debug_overlay_snapshot,
+            commands::debug_overlay::push_debug_overlay_ui_log,
+            commands::debug_overlay::clear_debug_overlay_logs,
             commands::user_routes::list_routes,
             commands::user_routes::save_user_route,
             commands::user_routes::delete_user_route,
@@ -333,6 +360,9 @@ pub fn run() {
             commands::maa_core::maa_find_gamescope_instances,
             commands::maa_core::maa_create_instance,
             commands::maa_core::maa_destroy_instance,
+            commands::maa_core::maa_release_controller,
+            commands::window_hold::maa_acquire_window_hold,
+            commands::window_hold::maa_release_window_hold,
             commands::maa_core::maa_connect_controller,
             commands::maa_core::maa_get_connection_status,
             commands::maa_core::maa_load_resource,
@@ -401,7 +431,9 @@ pub fn run() {
             commands::download::cancel_download,
             // 外部通知命令
             commands::notification::send_external_notifications,
+            commands::notification::send_external_notifications_v2,
             commands::notification::test_external_notification,
+            commands::notification::test_external_notification_v2,
             commands::notification::qq_bind_start,
             commands::notification::qq_bind_poll,
             // 系统相关命令
@@ -430,7 +462,7 @@ pub fn run() {
             commands::system::get_os,
             commands::system::get_system_info,
             commands::system::get_web_server_port,
-            commands::system::get_local_lan_ip,
+            commands::system::get_web_server_info,
             commands::system::get_webview2_dir,
             // 托盘相关命令
             commands::tray::set_minimize_to_tray,
@@ -458,6 +490,7 @@ pub fn run() {
                 // 窗口销毁时清理所有 agent 子进程与悬浮窗
                 tauri::WindowEvent::Destroyed => {
                     commands::fishing_overlay::destroy_overlay(window.app_handle());
+                    commands::debug_overlay::destroy_overlay(window.app_handle());
                     if let Some(state) = window.try_state::<Arc<MaaState>>() {
                         state.cleanup_all_agent_children();
                     }

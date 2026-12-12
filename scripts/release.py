@@ -30,7 +30,7 @@ CACHE = ROOT / ".build" / "downloads"
 SOURCE_DIRS = ("src", "ai", "client", "resource", "tasks", "options", "docs", "build", "scripts", "tests", "licenses", "changelog.d", ".github")
 SOURCE_FILES = ("interface.json", ".gitignore", ".gitattributes", ".node-version",
                 ".python-version", "rust-toolchain.toml", "pyproject.toml", "uv.lock",
-                "README.md", "README.en.md", "CHANGELOG.md",
+                "AGENTS.md", "README.md", "README.en.md", "CHANGELOG.md",
                 "THIRD_PARTY_NOTICES.md", "LICENSE", "LICENSE.md")
 RUNTIME_DIRS = ("ai", "resource", "tasks", "options")
 GENERATED_DIRS = {"node_modules", "target", "dist", "__pycache__", ".git", "schemas", ".cloudflare", ".wrangler"}
@@ -50,6 +50,9 @@ def is_local_helper(path: Path, *, root: Path | None = None) -> bool:
     parts = path.relative_to(root or ROOT).parts
     # ai/ is the published standard for users' own AI tools, not personal material.
     if parts[:1] == ("ai",):
+        return False
+    # Root AGENTS.md is the repository's shared public development guide.
+    if parts == ("AGENTS.md",):
         return False
     return (any(fnmatchcase(part, pattern) for part in parts for pattern in LOCAL_HELPER_PATTERNS)
             or (len(parts) >= 2 and parts[0] == ".github" and parts[1] in LOCAL_GITHUB_HELPERS))
@@ -122,7 +125,10 @@ def locked_maafw_version() -> str:
     uv_lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
     for pkg in uv_lock.get("package", []):
         if pkg.get("name") == "maafw":
-            return pkg["version"]
+            version = pkg["version"]
+            if not isinstance(version, str):
+                raise ValueError("uv.lock maafw version must be a string")
+            return version
     raise ValueError("uv.lock is missing the maafw package")
 
 
@@ -162,7 +168,7 @@ def verify_source():
     return files
 
 
-def download(artifact: dict) -> Path:
+def download(artifact: dict[str, str]) -> Path:
     CACHE.mkdir(parents=True, exist_ok=True)
     path = CACHE / artifact["name"]
     if path.is_file() and sha256(path) == artifact["sha256"]:
@@ -500,7 +506,10 @@ CLIENT_EMBEDDED_INPUTS = (
 
 
 def expected_client_version() -> str:
-    return read_json(ROOT / "client/package.json")["version"]
+    version = read_json(ROOT / "client/package.json")["version"]
+    if not isinstance(version, str):
+        raise ValueError("client/package.json version must be a string")
+    return version
 
 
 def client_embedded_input_hashes() -> dict[str, str]:

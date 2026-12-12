@@ -6,6 +6,7 @@ import {
   setExplorationEnabled,
   useExplorationStore,
 } from '@/services/explorationService';
+import { monitorIdleRelease } from '@/services/idleReleaseService';
 import { explorationFeatures } from '@/types/exploration';
 import { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
 import {
@@ -92,6 +93,7 @@ import {
 } from '@/utils/windowUtils';
 import { LoadingScreen } from './components/app';
 import { useRunResultNotifier } from '@/utils/useRunResultNotifier';
+import { DebugOverlaySyncBridge } from '@/components/DebugOverlaySyncBridge';
 
 /** Keep in step with SETUP_VERSION in FirstRunSetup, which stays lazily loaded. */
 const SETUP_VERSION = 1;
@@ -166,6 +168,7 @@ function App() {
     return () => { window.clearInterval(timer); window.removeEventListener("focus", refresh); };
   }, []);
   useEffect(() => monitorExploration(), []);
+  useEffect(() => monitorIdleRelease(), []);
   const [loadingState, setLoadingState] = useState<LoadingState>('loading');
   useFishingOverlaySync(loadingState === 'success');
   useEffect(() => {
@@ -175,7 +178,7 @@ function App() {
       await trimLogBudgets();
     };
     void runLogMaintenance();
-    const timer = window.setInterval(() => { void runLogMaintenance(); }, 60 * 60 * 1000);
+    const timer = window.setInterval(() => { void runLogMaintenance(); }, 20 * 60 * 1000);
     return () => window.clearInterval(timer);
   }, [loadingState, logRetentionDays]);
   useEffect(() => {
@@ -1864,6 +1867,8 @@ function App() {
           <LazyBadPathModal show={showBadPathModal} type={badPathType} />
         </Suspense>
       )}
+
+      <DebugOverlaySyncBridge ready={loadingState === 'success'} />
     </>
   );
 
