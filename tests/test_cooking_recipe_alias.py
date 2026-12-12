@@ -197,8 +197,10 @@ def test_remote_host_start_game_and_close_game_already_closed() -> None:
 
     # 1. close_game when no game window exists should succeed cleanly
     close_plan = compile_plan(root, iface, task_names=["close_game"])
-    backend = RemoteHostBackend("http://127.0.0.1:12701")
-    with mock.patch.object(backend, "discover_windows", return_value={"windows": []}):
+    backend = RemoteHostBackend("http://127.0.0.1:12701", root=root)
+    with mock.patch.object(backend, "ensure_host_running", return_value=False), mock.patch.object(
+        backend, "discover_windows", return_value={"windows": []}
+    ):
         res = backend.run_plan(root, iface, close_plan)
     assert res["ok"] is True
     assert res["status"] == "completed"
@@ -211,10 +213,11 @@ def test_remote_host_start_game_and_close_game_already_closed() -> None:
     def _fake_request(method: str, path: str, body: Any = None):
         requests_made.append((method, path, body))
         if path == "/api/maa/state":
-            # First call before start: not connected; second call after start: Succeeded
+            connected = any(p.endswith("/connect") for _, p, _ in requests_made)
+            loaded = any(p.endswith("/resource/load") for _, p, _ in requests_made)
             started = any(p.endswith("/tasks/start") for _, p, _ in requests_made)
             if not started:
-                return {"instances": {"cli": {"connected": False, "resource_loaded": False}}}
+                return {"instances": {"cli": {"connected": connected, "resource_loaded": loaded}}}
             return {
                 "instances": {
                     "cli": {
@@ -235,7 +238,7 @@ def test_remote_host_start_game_and_close_game_already_closed() -> None:
             return {"taskIds": [101, 102]}
         return {"ok": True}
 
-    with mock.patch.object(
+    with mock.patch.object(backend, "ensure_host_running", return_value=False), mock.patch.object(
         backend,
         "discover_windows",
         return_value={"windows": [{"handle": 12345, "window_name": "星布谷地", "class_name": "UnityWndClass"}]},
@@ -247,3 +250,44 @@ def test_remote_host_start_game_and_close_game_already_closed() -> None:
     assert len(start_calls) == 1
     submitted_entries = [t["entry"] for t in start_calls[0]["tasks"]]
     assert submitted_entries == ["MaaPetit_StartGame", "MaaPetit_CloseGame"]
+
+
+def test_remote_host_auto_launches_app_and_sync_pins_local_version() -> None:
+    import tempfile
+    from unittest import mock
+    import sys
+    from maapetit.cli.backends import RemoteHostBackend
+
+    root = Path(__file__).resolve().parents[1]
+    scripts_dir = str(root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import sync_to_app
+
+    with tempfile.TemporaryDirectory() as tmp:
+        app_dir = Path(tmp) / "MaaPetit-App"
+        app_dir.mkdir()
+        exe = app_dir / "MaaPetit.exe"
+        exe.write_bytes(b"")
+        iface = app_dir / "interface.json"
+        iface.write_text('{"name":"MaaPetit","version":"0.2.6-beta.3"}', encoding="utf-8")
+
+        # Version pinning converts -beta.3 -> -local.3 and is idempotent
+        old_v, new_v, changed = sync_to_app.pin_local_version(iface)
+        assert (old_v, new_v, changed) == ("0.2.6-beta.3", "0.2.6-local.3", True)
+        old_v2, new_v2, changed2 = sync_to_app.pin_local_version(iface)
+        assert (old_v2, new_v2, changed2) == ("0.2.6-local.3", "0.2.6-local.3", False)
+
+        # ensure_host_running launches MaaPetit.exe when loopback host is offline, then succeeds on ping
+        backend = RemoteHostBackend("http://127.0.0.1:12701", root=root)
+        ping_results = iter([False, True])
+        with mock.patch("maapetit.cli.backends.os.name", "nt"), mock.patch.object(
+            backend, "_resolve_host_app_executable", return_value=exe
+        ), mock.patch.object(
+            backend, "_probe_ping", side_effect=lambda **_kw: next(ping_results)
+        ), mock.patch("maapetit.cli.backends.os.startfile", create=True) as mock_start, mock.patch(
+            "maapetit.cli.backends.time.sleep"
+        ):
+            launched = backend.ensure_host_running(root)
+        assert launched is True
+        mock_start.assert_called_once_with(str(exe))

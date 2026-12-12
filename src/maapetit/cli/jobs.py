@@ -676,7 +676,7 @@ def run_worker_entrypoint(job_dir_str: str) -> int:
     try:
         interface = load_project_interface(root)
         if meta.get("backend") == "host" and meta.get("host"):
-            backend = RemoteHostBackend(meta["host"])
+            backend = RemoteHostBackend(meta["host"], root=root)
             result = backend.run_plan(
                 root,
                 interface,

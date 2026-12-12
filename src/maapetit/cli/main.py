@@ -474,7 +474,7 @@ def _cmd_run(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
 
     try:
         if host:
-            result = RemoteHostBackend(host).run_plan(
+            result = RemoteHostBackend(host, root=root).run_plan(
                 root,
                 interface,
                 plan,
@@ -529,7 +529,10 @@ def _cmd_screenshot(flags: dict[str, Any]) -> dict[str, Any]:
     out_path = Path(out_raw).expanduser() if out_raw else None
     host = _effective_host(flags)
     if host:
-        return RemoteHostBackend(host).capture_screenshot(
+        root_opt = resolve_root(flags.get("root"))
+        rb = RemoteHostBackend(host, root=root_opt)
+        rb.ensure_host_running(root_opt)
+        return rb.capture_screenshot(
             instance_id=flags.get("instance") or "cli",
             out_path=out_path,
             include_base64=include_b64,

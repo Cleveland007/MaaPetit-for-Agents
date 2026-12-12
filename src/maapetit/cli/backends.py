@@ -671,9 +671,107 @@ class LocalMaafwBackend:
 class RemoteHostBackend:
     """HTTP client targeting MaaPetit's built-in Rust Axum web_server.rs (:12701)."""
 
-    def __init__(self, host_url: str, *, request_timeout: float = 15.0):
+    def __init__(self, host_url: str, *, request_timeout: float = 15.0, root: Path | None = None):
         self.base_url = host_url.rstrip("/")
         self.request_timeout = request_timeout
+        self.root = root
+
+    def _is_local_loopback(self) -> bool:
+        try:
+            host = (urllib.parse.urlsplit(self.base_url).hostname or "").lower()
+        except Exception:
+            return False
+        return host in ("127.0.0.1", "localhost", "::1")
+
+    @staticmethod
+    def _resolve_host_app_executable(root: Path | None) -> Path | None:
+        env_exe = os.environ.get("MAAPETIT_APP_EXE", "").strip().strip('"')
+        if env_exe:
+            p = Path(os.path.expandvars(env_exe)).expanduser()
+            if p.is_file():
+                return p.resolve()
+        if root is not None:
+            for cand in (
+                root.parent / "MaaPetit-App" / "MaaPetit.exe",
+                root / "MaaPetit.exe",
+            ):
+                if cand.is_file():
+                    return cand.resolve()
+        return None
+
+    @staticmethod
+    def _ensure_host_webserver_config(exe: Path) -> None:
+        cfg_path = exe.parent / "config" / "mxu-MaaPetit.json"
+        if not cfg_path.is_file():
+            return
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            settings = data.get("settings")
+            if isinstance(settings, dict) and settings.get("webServerEnabled") is not True:
+                settings["webServerEnabled"] = True
+                cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _probe_ping(self, *, timeout_s: float = 1.5) -> bool:
+        req = urllib.request.Request(f"{self.base_url}/ping", method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                return 200 <= getattr(resp, "status", 200) < 500
+        except Exception:
+            return False
+
+    def ensure_host_running(
+        self,
+        root: Path | None = None,
+        *,
+        launch_timeout: float = 35.0,
+        stop_flag: threading.Event | None = None,
+        emit: EventCallback | None = None,
+    ) -> bool:
+        """Ensure the local MaaPetit desktop host is running; auto-launch MaaPetit.exe on Windows if offline.
+
+        Returns True if this call launched MaaPetit.exe, False if it was already reachable.
+        """
+        if self._probe_ping(timeout_s=1.5):
+            return False
+        if not self._is_local_loopback():
+            raise CliError(f"cannot reach MaaPetit host {self.base_url}", code="host_unreachable")
+        if os.name != "nt":
+            raise CliError(f"cannot reach local MaaPetit host {self.base_url}", code="host_unreachable")
+
+        exe = self._resolve_host_app_executable(root or self.root)
+        if exe is None:
+            raise CliError(
+                f"MaaPetit 桌面宿主 {self.base_url} 未运行，且未找到 MaaPetit.exe（可设置环境变量 MAAPETIT_APP_EXE）。",
+                code="host_unreachable",
+            )
+
+        self._ensure_host_webserver_config(exe)
+        if emit is not None:
+            emit({"event": "host_launching", "executable": str(exe), "url": self.base_url})
+        try:
+            # os.startfile uses ShellExecuteW("open"), properly presenting UAC elevation without WinError 740.
+            os.startfile(str(exe))  # type: ignore[attr-defined]
+        except OSError as exc:
+            raise CliError(f"无法自动启动 MaaPetit 宿主 ({exe}): {exc}", code="host_launch_failed") from exc
+
+        deadline = time.monotonic() + max(5.0, float(launch_timeout))
+        while time.monotonic() < deadline:
+            if stop_flag is not None and stop_flag.is_set():
+                raise CliError("cancelled while waiting for MaaPetit host startup", code="cancelled")
+            if self._probe_ping(timeout_s=1.5):
+                if emit is not None:
+                    emit({"event": "host_ready", "url": self.base_url})
+                time.sleep(1.0)
+                return True
+            time.sleep(1.0)
+
+        raise CliError(
+            f"已尝试启动 {exe}，但在 {int(launch_timeout)}s 内未检测到 {self.base_url} 上线"
+            "（请确认已允许 UAC 提权弹窗，且客户端内已开启本地 Web 服务）。",
+            code="host_unreachable",
+        )
 
     def _request(self, method: str, path: str, body: Any = None) -> Any:
         url = f"{self.base_url}{path}"
@@ -1070,6 +1168,9 @@ class RemoteHostBackend:
         ctrl = _controller_def(interface, plan.get("controller"))
         encoded_id = urllib.parse.quote(instance_id, safe="")
         hwnd_val = _parse_window_selector(window_selector)
+
+        # Auto-launch local MaaPetit desktop host if offline so callers don't fall back to un-elevated local mode.
+        self.ensure_host_running(root, stop_flag=stop_flag, emit=emit)
 
         plan_tasks = list(plan.get("tasks") or [])
 
