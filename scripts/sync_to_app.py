@@ -16,7 +16,9 @@ SYNC_DIRS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("options", "options", (".json",)),
     ("resource/pipeline", "resource/pipeline", (".json",)),
     ("resource/i18n", "resource/i18n", (".json",)),
+    ("resource/data", "resource/data", (".json", ".npz")),
     ("resource/icons", "resource/icons", (".png", ".jpg", ".webp", ".svg")),
+    ("resource/image", "resource/image", (".png", ".jpg", ".webp")),
 )
 
 

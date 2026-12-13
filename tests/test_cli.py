@@ -483,6 +483,10 @@ class LocalBackendMockTests(unittest.TestCase):
             def open(_path):
                 return True
 
+            @staticmethod
+            def version():
+                return "5.0.0"
+
         class FakeResource:
             def post_bundle(self, _path):
                 return FakeJob(True)

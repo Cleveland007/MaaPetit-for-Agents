@@ -39,7 +39,7 @@ jobs:
           prefix-key: v1-rust-host
       - name: Run Rust unit tests
         shell: pwsh
-        run: cargo test --manifest-path client/src-tauri/Cargo.toml --lib --locked
+        run: cargo test --manifest-path client/src-tauri/Cargo.toml --workspace --lib --locked
       - name: Build release MaaPetit.exe
         shell: pwsh
         run: |
