@@ -319,3 +319,57 @@ def test_tree_chopping_cli_compilation_and_sun_hours() -> None:
     assert param["sunset"] == "17:30"
     assert str(param["chop_hold_s"]) == "4.0"
     assert param["auto_eat"] is True
+
+
+def test_remote_host_start_game_calls_loopback_host_endpoint() -> None:
+    from unittest import mock
+    from maapetit.cli.backends import RemoteHostBackend
+
+    root = Path(__file__).resolve().parents[1]
+    iface = load_project_interface(root)
+    plan = compile_plan(root, iface, task_names=["start_game"])
+    backend = RemoteHostBackend("http://127.0.0.1:12701", root=root)
+    calls: list[tuple[str, str, Any]] = []
+    win_seq = iter(
+        [
+            {"windows": []},  # Before start-game: game not running yet
+            {"windows": [{"handle": 55555, "window_name": "星布谷地", "class_name": "UnityWndClass"}]},
+        ]
+    )
+
+    def _fake_req(method: str, path: str, body: Any = None, *, timeout: float | None = None):
+        calls.append((method, path, body))
+        if path == "/api/maa/start-game":
+            return {"ok": True, "exit_code": 0}
+        if path == "/api/maa/state":
+            started = any(p.endswith("/tasks/start") for _, p, _ in calls)
+            if not started:
+                connected = any(p.endswith("/connect") for _, p, _ in calls)
+                loaded = any(p.endswith("/resource/load") for _, p, _ in calls)
+                return {"instances": {"cli": {"connected": connected, "resource_loaded": loaded}}}
+            return {
+                "instances": {
+                    "cli": {
+                        "connected": True,
+                        "resource_loaded": True,
+                        "is_running": False,
+                        "task_run_state": {
+                            "overall_status": "Succeeded",
+                            "statuses": {"cli-0-__MXU_PRETASK__start_game": "succeeded"},
+                        },
+                    }
+                }
+            }
+        if path.endswith("/tasks/start"):
+            return {"taskIds": [777]}
+        return {"ok": True}
+
+    with mock.patch.object(backend, "ensure_host_running", return_value=False), mock.patch.object(
+        backend, "discover_windows", side_effect=lambda *_a, **_kw: next(win_seq)
+    ), mock.patch.object(backend, "_request", side_effect=_fake_req):
+        res = backend.run_plan(root, iface, plan)
+
+    assert res["ok"] is True
+    start_game_calls = [(m, p, b) for m, p, b in calls if p == "/api/maa/start-game"]
+    assert len(start_game_calls) == 1
+    assert start_game_calls[0][2]["instance_id"] == "cli"

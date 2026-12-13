@@ -773,7 +773,7 @@ class RemoteHostBackend:
             code="host_unreachable",
         )
 
-    def _request(self, method: str, path: str, body: Any = None) -> Any:
+    def _request(self, method: str, path: str, body: Any = None, *, timeout: float | None = None) -> Any:
         url = f"{self.base_url}{path}"
         data = None
         headers = {"Accept": "application/json"}
@@ -782,7 +782,7 @@ class RemoteHostBackend:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.request_timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout or self.request_timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 if not raw:
                     return None
@@ -1068,13 +1068,16 @@ class RemoteHostBackend:
         ctrl: dict[str, Any],
         start_item: dict[str, Any],
         *,
+        instance_id: str = "cli",
         deadline: float | None,
         stop_flag: threading.Event,
         emit: EventCallback,
     ) -> bool:
         """Ensure the game window is running on the host before submitting MaaPetit_StartGame.
 
-        Returns True if a new game process was launched (caller should reconnect to the fresh HWND).
+        Prefers the host's loopback-only whitelisted ``POST /api/maa/start-game`` endpoint
+        (running elevated inside MaaPetit.exe without UAC prompts), falling back to local
+        launch on older host builds that return HTTP 404.
         """
         if ctrl.get("type") != "Win32":
             return False
@@ -1091,12 +1094,36 @@ class RemoteHostBackend:
             configured_path = prog_opt
 
         timeout_opt = opts.get("StartGameTimeout")
-        launch_timeout = 120.0
+        launch_timeout = 300.0
         if isinstance(timeout_opt, dict) and timeout_opt.get("seconds"):
             try:
                 launch_timeout = max(30.0, min(900.0, float(timeout_opt["seconds"])))
             except (TypeError, ValueError):
                 pass
+
+        if self._is_local_loopback():
+            emit({"event": "start_game_host_pretask", "url": f"{self.base_url}/api/maa/start-game"})
+            try:
+                resp = self._request(
+                    "POST",
+                    "/api/maa/start-game",
+                    {"instance_id": instance_id, "timeout_s": int(launch_timeout)},
+                    timeout=max(self.request_timeout, launch_timeout + 30.0),
+                )
+                if isinstance(resp, dict) and resp.get("ok"):
+                    emit({"event": "start_game_host_completed", "exit_code": resp.get("exit_code", 0)})
+                    return True
+                err_detail = resp.get("error") if isinstance(resp, dict) else resp
+                raise CliError(
+                    f"宿主启动游戏 pretask 失败（exit_code={resp.get('exit_code') if isinstance(resp, dict) else '?'}）：{err_detail or '请检查 logs/startup 日志'}",
+                    code="start_game_failed",
+                )
+            except CliError as exc:
+                # Older MaaPetit.exe builds without /api/maa/start-game return 404; fall back to local launch.
+                if exc.code == "host_http_error" and "HTTP 404" in str(exc):
+                    pass
+                else:
+                    raise
 
         exe = self._resolve_start_game_executable(root, configured_path)
         if exe is None:
@@ -1263,6 +1290,7 @@ class RemoteHostBackend:
                     interface,
                     ctrl,
                     item,
+                    instance_id=instance_id,
                     deadline=deadline,
                     stop_flag=stop_flag,
                     emit=emit,

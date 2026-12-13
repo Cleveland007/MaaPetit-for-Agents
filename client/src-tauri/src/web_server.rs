@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, Request, State,
+        ConnectInfo, Query, Request, State,
     },
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
@@ -911,6 +911,8 @@ pub async fn start_web_server(
         // Maa 状态查询
         .route("/maa/state", get(handle_get_maa_state))
         .route("/maa/initialized", get(handle_get_maa_initialized))
+        // 仅限本机回环调用的白名单游戏启动接口（复用已提权宿主执行 start_game pretask）
+        .route("/maa/start-game", post(handle_start_game))
         // Maa 设备扫描
         .route("/maa/devices", get(handle_get_adb_devices))
         .route("/maa/windows", get(handle_get_win32_windows))
@@ -1059,7 +1061,7 @@ pub async fn start_web_server(
     // 在 _running_guard 之前完成并释放 listener，确保 shutdown_web_server() 返回时
     // 监听套接字已在内核关闭，新启动的进程能直接复用原端口。
     tokio::select! {
-        res = axum::serve(listener, app) => {
+        res = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => {
             if let Err(e) = res {
                 log::error!("Web server error: {}", e);
             }
@@ -2030,6 +2032,123 @@ async fn handle_restart_as_admin(State(state): State<WebState>) -> impl IntoResp
     }
 }
 
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct StartGameRequest {
+    instance_id: Option<String>,
+    timeout_s: Option<u64>,
+}
+
+fn is_loopback_peer(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// POST /api/maa/start-game
+///
+/// 仅允许本机回环（127.0.0.1 / ::1）调用，严格白名单执行 `maapetit.agent.start_game`
+/// 预置启动流程（不接受外部传入的任意可执行路径或命令参数）。
+async fn handle_start_game(
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    State(state): State<WebState>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    if !is_loopback_peer(&peer_addr) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "start-game is restricted to loopback clients"
+            })),
+        )
+            .into_response();
+    }
+
+    let req: StartGameRequest = if body.is_empty() {
+        StartGameRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "Invalid start-game request body"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let instance_id = req
+        .instance_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cli")
+        .to_string();
+    let timeout_s = req.timeout_s.unwrap_or(300).clamp(30, 900);
+
+    let Some(base_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "Unable to resolve MaaPetit executable directory"
+            })),
+        )
+            .into_response();
+    };
+
+    if let Ok(mut reqs) = state.maa_state.pre_action_stop_requests.lock() {
+        reqs.remove(&instance_id);
+    }
+
+    let options_json = serde_json::json!({
+        "StartGameTimeout": { "seconds": timeout_s }
+    })
+    .to_string();
+    let args = vec![
+        "-m".to_string(),
+        "maapetit.agent.start_game".to_string(),
+        options_json,
+    ];
+
+    match crate::commands::system::run_pretask_impl(
+        &state.maa_state,
+        instance_id,
+        "./python/python.exe".to_string(),
+        args,
+        Some(base_dir.to_string_lossy().into_owned()),
+        Some(true),
+    )
+    .await
+    {
+        Ok(exit_code) => Json(serde_json::json!({
+            "ok": exit_code == 0,
+            "exit_code": exit_code,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": e,
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_get_account_state() -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     crate::commands::account_state::get_account_state()
         .await
@@ -2165,6 +2284,16 @@ mod aggregator_route_tests {
         }
         headers.insert(header::ORIGIN,"http://localhost:12701".parse().unwrap());assert!(aggregator_mutation_origin_allowed(&headers));
         #[cfg(debug_assertions)] {headers.insert(header::ORIGIN,"http://localhost:1420".parse().unwrap());assert!(aggregator_mutation_origin_allowed(&headers));}
+    }
+
+    #[test]
+    fn start_game_loopback_gate_rejects_non_loopback_peers() {
+        use std::net::Ipv6Addr;
+        assert!(is_loopback_peer(&SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000)));
+        assert!(is_loopback_peer(&SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 50000)));
+        assert!(is_loopback_peer(&SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 50000)));
+        assert!(!is_loopback_peer(&SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 50000)));
+        assert!(!is_loopback_peer(&SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 50000)));
     }
 }
 #[derive(serde::Deserialize)]

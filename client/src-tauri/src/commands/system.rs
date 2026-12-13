@@ -630,9 +630,8 @@ pub async fn run_action(
 /// 与 `run_action` 不同：`args` 直接以数组形式传入，不做 shell 分词，从而完整保留
 /// 由 option 序列化得到的单行紧凑 JSON 参数（含引号、花括号）。始终等待进程退出，
 /// 并复用 `pre_action_stop_requests` 支持前置阶段的取消。
-#[tauri::command]
-pub async fn run_pretask(
-    state: State<'_, Arc<MaaState>>,
+pub async fn run_pretask_impl(
+    state: &Arc<MaaState>,
     instance_id: String,
     program: String,
     args: Vec<String>,
@@ -711,6 +710,18 @@ pub async fn run_pretask(
 
         sleep(Duration::from_millis(100)).await;
     }
+}
+
+#[tauri::command]
+pub async fn run_pretask(
+    state: State<'_, Arc<MaaState>>,
+    instance_id: String,
+    program: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    cancel_on_stop: Option<bool>,
+) -> Result<i32, String> {
+    run_pretask_impl(&state, instance_id, program, args, cwd, cancel_on_stop).await
 }
 
 /// 重新尝试加载 MaaFramework 库

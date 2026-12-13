@@ -1,0 +1,54 @@
+name: Build Host Executable (Windows x64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-exe:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: client/package.json
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: client/pnpm-lock.yaml
+      - name: Build frontend dist
+        working-directory: client
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client/src-tauri
+          prefix-key: v1-rust-host
+      - name: Run Rust unit tests
+        shell: pwsh
+        run: cargo test --manifest-path client/src-tauri/Cargo.toml --lib --locked
+      - name: Build release MaaPetit.exe
+        shell: pwsh
+        run: |
+          cargo build --manifest-path client/src-tauri/Cargo.toml --release --locked
+          New-Item -ItemType Directory -Force -Path dist-exe | Out-Null
+          Copy-Item -Force client/src-tauri/target/release/mxu.exe dist-exe/MaaPetit.exe
+      - uses: actions/upload-artifact@v6
+        with:
+          name: MaaPetit-Host-Exe-Windows-x64
+          path: dist-exe/MaaPetit.exe
+          if-no-files-found: error
+          retention-days: 7
