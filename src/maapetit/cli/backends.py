@@ -1117,19 +1117,67 @@ class RemoteHostBackend:
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
         }
+        proc: subprocess.Popen[Any] | None = None
         if os.name == "nt":
             base_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
             breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+
+            def _launch_via_shell_or_launcher() -> None:
+                nonlocal proc
+                try:
+                    if len(launch_cmd) > 1:
+                        os.startfile(str(exe), arguments=" ".join(launch_cmd[1:]))  # type: ignore[attr-defined]
+                    else:
+                        os.startfile(str(exe))  # type: ignore[attr-defined]
+                    return
+                except OSError as sh_exc:
+                    # Sandboxed/non-interactive sessions cannot display UAC for PetitPlanet.exe (WinError 50).
+                    # Fall back to asInvoker miHoYo launcher.exe if available, then keep waiting for the game window.
+                    launcher_cand: Path | None = None
+                    for parent in exe.parents[:3]:
+                        cand = parent / "launcher.exe"
+                        if cand.is_file() and cand.resolve() != exe.resolve():
+                            launcher_cand = cand.resolve()
+                            break
+                    if launcher_cand is not None:
+                        emit({"event": "start_game_launcher_fallback", "executable": str(launcher_cand), "reason": str(sh_exc)})
+                        try:
+                            proc = subprocess.Popen(
+                                [str(launcher_cand), "--game=hyg_cn"],
+                                cwd=str(launcher_cand.parent),
+                                creationflags=base_flags,
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                            return
+                        except OSError:
+                            pass
+                    raise CliError(
+                        f"无法直接拉起需管理员提权的 {exe.name}（{sh_exc}）。请从桌面手动启动游戏或在普通终端运行。",
+                        code="launch_failed",
+                    ) from sh_exc
+
             try:
                 proc = subprocess.Popen(launch_cmd, creationflags=base_flags | breakaway, **popen_kwargs)
             except OSError as exc:
-                if getattr(exc, "winerror", None) == 5:
-                    proc = subprocess.Popen(launch_cmd, creationflags=base_flags, **popen_kwargs)
+                winerr = getattr(exc, "winerror", None)
+                if winerr == 5:
+                    try:
+                        proc = subprocess.Popen(launch_cmd, creationflags=base_flags, **popen_kwargs)
+                    except OSError as exc2:
+                        if getattr(exc2, "winerror", None) == 740:
+                            _launch_via_shell_or_launcher()
+                        else:
+                            raise CliError(f"failed to launch {exe}: {exc2}", code="launch_failed") from exc2
+                elif winerr == 740:
+                    _launch_via_shell_or_launcher()
                 else:
                     raise CliError(f"failed to launch {exe}: {exc}", code="launch_failed") from exc
         else:
             proc = subprocess.Popen(launch_cmd, start_new_session=True, **popen_kwargs)
-        setattr(proc, "_child_created", False)
+        if proc is not None:
+            setattr(proc, "_child_created", False)
 
         wait_until = time.monotonic() + launch_timeout
         if deadline is not None:
