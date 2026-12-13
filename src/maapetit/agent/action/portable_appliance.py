@@ -541,7 +541,25 @@ def _find_interact_after_place(
     if not step_forward_first:
         _hold_key_safe(runtime, VK_W, 0.25)
         runtime.sleep(0.18)
-        return _detect_interact_f(runtime, runtime.capture(), f_tpl, interact_keywords)
+        hit = _detect_interact_f(runtime, runtime.capture(), f_tpl, interact_keywords)
+        if hit is not None:
+            return hit
+
+    # When furniture snaps to an offset grid tile (front-right / front-left), a short lateral/back nudge enters [F] range.
+    for nudge_vk, nudge_s in (
+        (VK_D, 0.32),
+        (VK_W, 0.25),
+        (VK_A, 0.58),
+        (VK_S, 0.35),
+        (VK_D, 0.30),
+    ):
+        if runtime.stopped:
+            return None
+        _hold_key_safe(runtime, nudge_vk, nudge_s)
+        runtime.sleep(0.20)
+        hit = _detect_interact_f(runtime, runtime.capture(), f_tpl, interact_keywords)
+        if hit is not None:
+            return hit
     return None
 
 
@@ -622,6 +640,19 @@ def deploy_portable_appliance(
         )
         if not found:
             _close_backpack_and_preview_safe(runtime)
+            # If the stove was already placed right beside the player in an earlier run, nudge around to find [F].
+            fallback_hit = _find_interact_after_place(runtime, f_tpl, interact_keywords, step_forward_first=False)
+            if fallback_hit is not None:
+                matched_name = fallback_hit[2] or keywords[0]
+                runtime.log(f"背包中无多余厨具，已在附近重新定位到已摆放厨具「{matched_name}」，直接交互打开。")
+                if not open_ui:
+                    return PortableApplianceResult(True, "deploy", matched_name, "already_nearby", False, False)
+                runtime.press_key(f_vk, post_delay=0.75)
+                deadline = task_time.monotonic() + max(1.0, float(open_ui_timeout_s))
+                while not runtime.stopped and task_time.monotonic() < deadline:
+                    if _is_cooking_ui_open(runtime, cook_vision, runtime.capture()):
+                        return PortableApplianceResult(True, "deploy", matched_name, "opened_nearby_appliance", False, True)
+                    runtime.sleep(0.25)
             runtime.log(f"未在背包「家具」中找到目标厨具（关键词：{' / '.join(keywords[:4])}）。")
             return PortableApplianceResult(False, "deploy", "", "appliance_not_found_in_backpack")
 
