@@ -10,17 +10,30 @@ import shutil
 import sys
 
 
-SYNC_FILES: tuple[tuple[str, str], ...] = (
-    ("src/maapetit/agent/action/portable_appliance.py", "python/Lib/site-packages/maapetit/agent/action/portable_appliance.py"),
-    ("src/maapetit/agent/action/cooking.py", "python/Lib/site-packages/maapetit/agent/action/cooking.py"),
-    ("src/maapetit/agent/cooking_vision.py", "python/Lib/site-packages/maapetit/agent/cooking_vision.py"),
-    ("src/maapetit/agent/fishing_vision.py", "python/Lib/site-packages/maapetit/agent/fishing_vision.py"),
-    ("src/maapetit/agent/main.py", "python/Lib/site-packages/maapetit/agent/main.py"),
-    ("tasks/Cooking.json", "tasks/Cooking.json"),
-    ("resource/pipeline/common.json", "resource/pipeline/common.json"),
-    ("resource/i18n/zh_cn.json", "resource/i18n/zh_cn.json"),
-    ("resource/i18n/en_us.json", "resource/i18n/en_us.json"),
+SYNC_DIRS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("src/maapetit", "python/Lib/site-packages/maapetit", (".py",)),
+    ("tasks", "tasks", (".json",)),
+    ("options", "options", (".json",)),
+    ("resource/pipeline", "resource/pipeline", (".json",)),
+    ("resource/i18n", "resource/i18n", (".json",)),
+    ("resource/icons", "resource/icons", (".png", ".jpg", ".webp", ".svg")),
 )
+
+
+def _iter_sync_pairs(root: Path, app_dir: Path):
+    for src_dir_rel, dst_dir_rel, exts in SYNC_DIRS:
+        src_base = root / src_dir_rel
+        if not src_base.is_dir():
+            continue
+        for src_path in sorted(src_base.rglob("*")):
+            if not src_path.is_file():
+                continue
+            if "__pycache__" in src_path.parts:
+                continue
+            if exts and src_path.suffix.lower() not in exts:
+                continue
+            rel = src_path.relative_to(src_base)
+            yield src_path, app_dir / dst_dir_rel / rel
 
 
 def resolve_app_dir(root: Path, explicit: str | None = None) -> Path | None:
@@ -57,14 +70,10 @@ def pin_local_version(interface_path: Path) -> tuple[str, str, bool]:
 
 def sync_to_app(root: Path, app_dir: Path, *, pin_local: bool = True) -> dict[str, object]:
     copied: list[str] = []
-    for src_rel, dst_rel in SYNC_FILES:
-        src_path = root / src_rel
-        dst_path = app_dir / dst_rel
-        if not src_path.is_file():
-            continue
+    for src_path, dst_path in _iter_sync_pairs(root, app_dir):
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_path, dst_path)
-        copied.append(dst_rel)
+        copied.append(str(dst_path.relative_to(app_dir)))
 
     version_info: dict[str, object] = {}
     iface_path = app_dir / "interface.json"

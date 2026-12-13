@@ -291,3 +291,31 @@ def test_remote_host_auto_launches_app_and_sync_pins_local_version() -> None:
             launched = backend.ensure_host_running(root)
         assert launched is True
         mock_start.assert_called_once_with(str(exe))
+
+
+def test_tree_chopping_cli_compilation_and_sun_hours() -> None:
+    root = Path(__file__).resolve().parents[1]
+    iface = load_project_interface(root)
+    plan = compile_plan(
+        root,
+        iface,
+        plan_spec={
+            "tasks": [
+                {
+                    "name": "tree_chopping",
+                    "options": {
+                        "TreeChopping_Route": "line",
+                        "TreeChopping_SunHours": {"sunrise": "06:30", "sunset": "17:30"},
+                        "TreeChopping_ChopHold": {"seconds": "4.0"},
+                        "TreeChopping_AutoEat": "Yes",
+                    },
+                }
+            ]
+        },
+    )
+    param = plan["tasks"][0]["pipeline_override"]["MaaPetit_TreeChopping"]["custom_action_param"]
+    assert param["route_style"] == "line"
+    assert param["sunrise"] == "06:30"
+    assert param["sunset"] == "17:30"
+    assert str(param["chop_hold_s"]) == "4.0"
+    assert param["auto_eat"] is True

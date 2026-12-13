@@ -125,6 +125,7 @@ class AgentConfig:
         "2. 【常用参数速查】\n"
         "   - 启停游戏：开启并登入游戏用 `start_game`（可放 plan 第 1 步，自动拉起游戏并点「开始游戏/进入游戏」清弹窗进 3D 主界面）；关闭游戏用 `close_game`（默认 `CloseGame_Mode: \"graceful_then_force\"`）。\n"
         "   - 钓鱼：默认 `fishing_coastal`；按条数停加选项 `CoastalFishing_CustomStop: true` + `CoastalFishing_CustomStopLimits: {\"target_catches\": \"<N>\"}`；按分钟停用 `max_duration_minutes`。河塘用 `fishing_spot`，星空街市用 `fishing_bazaar_bridge`。\n"
+        "   - 自动砍树：`tree_chopping`（默认 `TreeChopping_Route: \"line\"` 耕种土路+绿茵场白线，可选 `TreeChopping_SunHours: {\"sunrise\": \"07:00\", \"sunset\": \"16:00\"}` 日照设置、`TreeChopping_ChopHold: {\"seconds\": \"3.5\"}` 挥斧时长、`TreeChopping_AutoEat: \"Yes\"`；旧彩色地砖用 `TreeChopping_Route: \"tiles\"`；若指定砍 N 棵树用 `override: {\"MaaPetit_TreeChopping\": {\"custom_action_param\": {\"max_trees\": <N>}}}`）。\n"
         "   - 做菜：依次串联 `portable_appliance_deploy`（`PortableAppliance_Target: \"any\"`）→ `auto_cook`（`AutoCook_Recipe: \"<菜名>\"` [如「肉饼蒸蛋」，「鱼汤」自动映射为「时鱼汤」]；轮数/次数 `AutoCook_MaxRounds` 支持 `unlimited` 或任意正整数如 `\"200\"`、`\"1\"`；品质 `AutoCook_MaxQuality` 默认 `white` 仅白鱼/普通，说「蓝色以下/蓝色及以下」→ `blue`，说「紫色品质以下/紫色及以下/不碰金鱼」→ `purple`[紫+蓝+白]，说「全部/金色」→ `gold`；缺材料会自动标记完成继续下一步）→ `portable_appliance_stow`。\n"
         "   - 配比换算：1 份时鱼汤耗 2 条鱼。若说「钓 N 条鱼全做成鱼汤」可直接设 `AutoCook_MaxRounds: \"<N//2>\"`；若说「做 200 次肉饼蒸蛋」设 `AutoCook_Recipe: \"肉饼蒸蛋\"` + `AutoCook_MaxRounds: \"200\"`；若说把背包里的鱼全做成鱼汤则 `AutoCook_MaxRounds: \"unlimited\"`。\n"
         "3. 【不支持兜底】仅当包含尚未支持的动作（如自动出售料理/物品）时，明确指出哪一步不支持并回复：「功能还不支持，请反馈给作者，将在后续版本支持。」\n"
@@ -1395,6 +1396,7 @@ class QQBotRouter:
                 "/预检 <任务...> — 仅校验参数与编译计划（不操作游戏）",
                 "/日常 — 后台运行 DailyClaims 预设",
                 "/钓鱼 [分钟] — 后台海岸钓鱼（默认 20 分钟）",
+                "/砍树 [预检] — 后台运行自动砍树（白线路线）",
                 "/运行 <参数...> — 后台运行自定义 CLI 参数",
                 "/状态 (/status) — 查看运行中与最近任务",
                 "/日志 <job_id> — 查看任务最近事件日志",
@@ -1466,6 +1468,9 @@ class QQBotRouter:
 
         if head in ("/fish", "/钓鱼"):
             return await self._cmd_fish(target, rest)
+
+        if head in ("/chop", "/砍树"):
+            return await self._cmd_chop(target, rest)
 
         if head in ("/run", "/运行"):
             return await self._cmd_run_custom(target, rest)
@@ -1768,6 +1773,18 @@ class QQBotRouter:
             if not data.get("ok"):
                 return [text_segment(f"❌ 钓鱼预检失败：{data.get('error')}")]
             return [text_segment(f"✅ 海岸钓鱼 {minutes} 分钟预检通过 (plan_sha256={data.get('plan_sha256')})")]
+        args.append("--detach")
+        return await self._cmd_launch_detached(target, args)
+
+    async def _cmd_chop(self, target: ChatTarget, rest: str) -> list[dict[str, Any]]:
+        check_only = any(tok in ("--check", "预检") for tok in rest.split())
+        args = ["run", "tree_chopping"]
+        if check_only:
+            args.append("--check")
+            _, data = await self.cli.run(args)
+            if not data.get("ok"):
+                return [text_segment(f"❌ 自动砍树预检失败：{data.get('error')}")]
+            return [text_segment(f"✅ 自动砍树预检通过 (plan_sha256={data.get('plan_sha256')})")]
         args.append("--detach")
         return await self._cmd_launch_detached(target, args)
 
