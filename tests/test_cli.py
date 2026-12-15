@@ -146,10 +146,13 @@ def _start_fake_host(state: _FakeHostState) -> tuple[ThreadingHTTPServer, str]:
         def do_POST(self) -> None:  # noqa: N802
             body = self._read_json()
             if self.path == "/api/session/pair":
-                code = str((body or {}).get("code") or "")
+                code = body.strip() if isinstance(body, str) else str((body or {}).get("code") or "")
                 tok = state.pair_tokens.get(code)
                 if tok:
-                    self._send(200, {"token": tok})
+                    self.send_response(204)
+                    self.send_header("Set-Cookie", f"maapetit_session={tok}; HttpOnly; SameSite=Strict; Path=/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
                 else:
                     self._send(401, {"error": "invalid code"})
                 return
@@ -873,6 +876,15 @@ class RemoteHostAndDetachedJobTests(unittest.TestCase):
             self.assertEqual(e_code, 1)
             assert isinstance(e_res, dict)
             self.assertEqual(e_res["code"], "host_not_elevated")
+
+            # 8. v0.2.6-beta.7 Set-Cookie pairing flow exchanges JSON string code -> Bearer token
+            with tempfile.TemporaryDirectory() as tmp_root:
+                p_code, p_res, _ = run_cli(["host", "pair", "123456", "--host", url, "--root", tmp_root])
+                self.assertEqual(p_code, 0)
+                assert isinstance(p_res, dict)
+                self.assertTrue(p_res["ok"])
+                saved_tok = json.loads((Path(tmp_root) / "config" / "cli-host-token.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved_tok[url], "tok-secret-abc")
         finally:
             server.shutdown()
             server.server_close()

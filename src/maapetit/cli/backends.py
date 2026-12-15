@@ -887,6 +887,11 @@ class RemoteHostBackend:
                     msg = str(parsed["error"])
             except json.JSONDecodeError:
                 pass
+            if exc.code == 401:
+                raise CliError(
+                    f"宿主需要配对鉴权（HTTP 401，v0.2.6-beta.7+）：请在 MaaPetit 客户端「设置 → 远程控制 / Web 服务」生成配对码，再运行 maapetit-cli host pair <配对码> --host {self.base_url}",
+                    code="host_unauthorized",
+                ) from exc
             raise CliError(f"host HTTP {exc.code} on {method} {path}: {msg}", code="host_http_error") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise CliError(f"cannot reach MaaPetit host {self.base_url}: {exc}", code="host_unreachable") from exc
@@ -952,10 +957,47 @@ class RemoteHostBackend:
 
     def pair(self, code: str, *, device: str = "maapetit-cli") -> dict[str, Any]:
         """Exchange a one-time pairing code (v0.2.6-beta.7+) for a reusable Bearer token."""
-        resp = self._request("POST", "/api/session/pair", {"code": code.strip(), "device": device})
-        if not isinstance(resp, dict) or not resp.get("token"):
-            raise CliError("配对失败：宿主未返回有效 token（请确认配对码未过期且宿主版本 >= v0.2.6-beta.7）", code="pair_failed")
-        token = str(resp["token"]).strip()
+        url = f"{self.base_url}/api/session/pair"
+        payload = json.dumps(code.strip(), ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": device,
+        }
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        token: str | None = None
+        try:
+            with self._opener.open(req, timeout=self.request_timeout) as resp:
+                for cookie_hdr in resp.headers.get_all("Set-Cookie") or []:
+                    for part in cookie_hdr.split(";"):
+                        part_s = part.strip()
+                        if part_s.startswith("maapetit_session="):
+                            token = part_s.split("=", 1)[1].strip()
+                            break
+                    if token:
+                        break
+                if not token:
+                    raw = resp.read().decode("utf-8", errors="replace").strip()
+                    if raw:
+                        try:
+                            parsed = json.loads(raw)
+                            if isinstance(parsed, dict) and parsed.get("token"):
+                                token = str(parsed["token"]).strip()
+                        except json.JSONDecodeError:
+                            pass
+        except urllib.error.HTTPError as exc:
+            raise CliError(
+                f"配对失败（HTTP {exc.code}）：请确认配对码未过期且输入正确。",
+                code="pair_failed",
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise CliError(f"cannot reach MaaPetit host {self.base_url}: {exc}", code="host_unreachable") from exc
+
+        if not token:
+            raise CliError(
+                "配对失败：宿主未返回 session 凭据（请确认宿主版本 >= v0.2.6-beta.7）。",
+                code="pair_failed",
+            )
         self.token = token
         saved = str(self.save_token(self.root, self.base_url, token)) if self.root else None
         return {
