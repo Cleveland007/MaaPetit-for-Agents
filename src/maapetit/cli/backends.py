@@ -669,18 +669,72 @@ class LocalMaafwBackend:
 
 
 class RemoteHostBackend:
-    """HTTP client targeting MaaPetit's built-in Rust Axum web_server.rs (:12701)."""
+    """HTTP client targeting MaaPetit's built-in Rust Axum web server (:12701)."""
 
-    def __init__(self, host_url: str, *, request_timeout: float = 15.0, root: Path | None = None):
+    _TOKEN_FILE_REL = Path("config") / "cli-host-token.json"
+
+    def __init__(
+        self,
+        host_url: str,
+        *,
+        request_timeout: float = 15.0,
+        root: Path | None = None,
+        token: str | None = None,
+    ):
         self.base_url = host_url.rstrip("/")
         self.request_timeout = request_timeout
         self.root = root
+        self.token = (
+            token.strip()
+            if isinstance(token, str) and token.strip()
+            else self._load_saved_token(root, self.base_url)
+        )
         # Bypass Windows system proxy / Clash lookups on local loopback (2-5x faster per request).
         self._opener = (
             urllib.request.build_opener(urllib.request.ProxyHandler({}))
             if self._is_local_loopback()
             else urllib.request.build_opener()
         )
+
+    @classmethod
+    def _token_path(cls, root: Path | None) -> Path | None:
+        if root is None:
+            return None
+        return root / cls._TOKEN_FILE_REL
+
+    @classmethod
+    def _load_saved_token(cls, root: Path | None, base_url: str) -> str | None:
+        env_tok = os.environ.get("MAAPETIT_HOST_TOKEN", "").strip()
+        if env_tok:
+            return env_tok
+        path = cls._token_path(root)
+        if path is None or not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                tok = data.get(base_url.rstrip("/")) or data.get("default")
+                if isinstance(tok, str) and tok.strip():
+                    return tok.strip()
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def save_token(cls, root: Path, base_url: str, token: str) -> Path:
+        path = root / cls._TOKEN_FILE_REL
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing: dict[str, Any] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                pass
+        existing[base_url.rstrip("/")] = token.strip()
+        path.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return path
 
     def _is_local_loopback(self) -> bool:
         try:
@@ -771,6 +825,12 @@ class RemoteHostBackend:
             # os.startfile uses ShellExecuteW("open"), properly presenting UAC elevation without WinError 740.
             os.startfile(str(exe))  # type: ignore[attr-defined]
         except OSError as exc:
+            if getattr(exc, "winerror", None) == 50:
+                raise CliError(
+                    f"无法在非交互终端内弹出 UAC 拉起 {exe}（WinError 50）。"
+                    "请手动以管理员身份打开 MaaPetit.exe，并在设置中开启「开机自启动 + 最小化到托盘」保持常驻。",
+                    code="host_launch_failed",
+                ) from exc
             raise CliError(f"无法自动启动 MaaPetit 宿主 ({exe}): {exc}", code="host_launch_failed") from exc
 
         deadline = time.monotonic() + max(5.0, float(launch_timeout))
@@ -778,11 +838,20 @@ class RemoteHostBackend:
             if stop_flag is not None and stop_flag.is_set():
                 raise CliError("cancelled while waiting for MaaPetit host startup", code="cancelled")
             if self._probe_ping(timeout_s=1.5):
+                # Wait briefly for MaaFramework initialization so windows/connect don't race cold startup.
+                init_deadline = min(deadline, time.monotonic() + 5.0)
+                while time.monotonic() < init_deadline:
+                    try:
+                        init_info = self._request("GET", "/api/maa/initialized", timeout=1.5)
+                        if isinstance(init_info, dict) and init_info.get("initialized"):
+                            break
+                    except Exception:
+                        break
+                    time.sleep(0.10)
                 if emit is not None:
                     emit({"event": "host_ready", "url": self.base_url})
-                time.sleep(1.0)
                 return True
-            time.sleep(1.0)
+            time.sleep(0.5)
 
         raise CliError(
             f"已尝试启动 {exe}，但在 {int(launch_timeout)}s 内未检测到 {self.base_url} 上线"
@@ -794,6 +863,8 @@ class RemoteHostBackend:
         url = f"{self.base_url}{path}"
         data = None
         headers = {"Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -879,9 +950,156 @@ class RemoteHostBackend:
             }
         raise CliError(f"unsupported remote controller type: {ctrl_type}", code="unsupported_controller")
 
-    def stop(self, instance_id: str = "cli") -> dict[str, Any]:
+    def pair(self, code: str, *, device: str = "maapetit-cli") -> dict[str, Any]:
+        """Exchange a one-time pairing code (v0.2.6-beta.7+) for a reusable Bearer token."""
+        resp = self._request("POST", "/api/session/pair", {"code": code.strip(), "device": device})
+        if not isinstance(resp, dict) or not resp.get("token"):
+            raise CliError("配对失败：宿主未返回有效 token（请确认配对码未过期且宿主版本 >= v0.2.6-beta.7）", code="pair_failed")
+        token = str(resp["token"]).strip()
+        self.token = token
+        saved = str(self.save_token(self.root, self.base_url, token)) if self.root else None
+        return {
+            "ok": True,
+            "host": self.base_url,
+            "device": device,
+            "saved_token_file": saved,
+        }
+
+    def get_host_health(self) -> dict[str, Any]:
+        """Collect host elevation, version, always-on tray/update settings, and live focus/running state."""
+        health: dict[str, Any] = {"url": self.base_url, "reachable": True}
+        try:
+            elev = self._request("GET", "/api/system/is-elevated", timeout=3.0)
+            if isinstance(elev, dict):
+                health["elevated"] = bool(elev.get("elevated"))
+        except Exception:
+            pass
+        try:
+            init_info = self._request("GET", "/api/maa/initialized", timeout=3.0)
+            if isinstance(init_info, dict):
+                health["maa_initialized"] = bool(init_info.get("initialized"))
+                health["maafw_version"] = init_info.get("version")
+        except Exception:
+            pass
+        try:
+            iface = self._request("GET", "/api/interface", timeout=3.0)
+            if isinstance(iface, dict):
+                health["version"] = (iface.get("interface") or {}).get("version")
+                health["base_path"] = iface.get("basePath")
+        except Exception:
+            pass
+        try:
+            cfg = self._request("GET", "/api/config", timeout=3.0)
+            if isinstance(cfg, dict):
+                s = cfg.get("settings") or {}
+                health["minimize_to_tray"] = bool(s.get("minimizeToTray"))
+                health["web_server_enabled"] = bool(s.get("webServerEnabled"))
+                mc = s.get("mirrorChyan") if isinstance(s.get("mirrorChyan"), dict) else {}
+                health["auto_update"] = bool(mc.get("autoUpdate"))
+        except Exception:
+            pass
+        try:
+            st = self._request("GET", "/api/maa/state", timeout=3.0) or {}
+            insts = st.get("instances") if isinstance(st, dict) else {}
+            if isinstance(insts, dict):
+                health["instances"] = list(insts.keys())
+                health["running_instances"] = [
+                    k for k, v in insts.items() if isinstance(v, dict) and v.get("is_running")
+                ]
+        except Exception:
+            pass
+        try:
+            logs_summary = self.get_logs_summary(tail=5)
+            health["focus_paused"] = bool(logs_summary.get("focus_paused"))
+            health["focus_detail"] = logs_summary.get("focus_detail")
+        except Exception:
+            pass
+        return health
+
+    def enable_always_on(self) -> dict[str, Any]:
+        """Enable minimizeToTray + webServerEnabled and disable mirrorChyan.autoUpdate via live host API."""
+        cfg = self._request("GET", "/api/config", timeout=5.0)
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("settings"), dict):
+            raise CliError("宿主 /api/config 返回格式异常，无法更新配置", code="host_config_error")
+        settings = cfg["settings"]
+        settings["minimizeToTray"] = True
+        settings["webServerEnabled"] = True
+        mc = settings.get("mirrorChyan")
+        if isinstance(mc, dict):
+            mc["autoUpdate"] = False
+        self._request("PUT", "/api/config", cfg, timeout=5.0)
+        return {
+            "ok": True,
+            "host": self.base_url,
+            "minimizeToTray": True,
+            "webServerEnabled": True,
+            "autoUpdate": False,
+            "note": "已开启关闭窗口最小化到托盘；如需开机免 UAC 自动提权常驻，请在 MaaPetit 设置中顺手打开「开机自启动」。",
+        }
+
+    def get_logs_summary(self, *, instance_id: str | None = None, tail: int = 20) -> dict[str, Any]:
+        """Read UTF-8 host logs and detect whether any active instance is stalled on focus-lost pause."""
+        all_logs = self.get_logs(instance_id=None)
+        if not isinstance(all_logs, dict):
+            return {"ok": True, "host": self.base_url, "instances": {}, "focus_paused": False, "focus_detail": None}
+        filtered: dict[str, list[dict[str, Any]]] = {}
+        focus_paused = False
+        focus_detail: str | None = None
+        for inst_key, entries in all_logs.items():
+            if instance_id and inst_key != instance_id:
+                continue
+            if not isinstance(entries, list):
+                continue
+            sliced = entries[-max(1, int(tail)):] if entries else []
+            filtered[inst_key] = sliced
+            if sliced:
+                last_msg = str(sliced[-1].get("message") or "")
+                if "游戏已离开前台" in last_msg:
+                    focus_paused = True
+                    focus_detail = f"[{inst_key}] {last_msg}"
+        return {
+            "ok": True,
+            "host": self.base_url,
+            "focus_paused": focus_paused,
+            "focus_detail": focus_detail,
+            "instances": filtered,
+        }
+
+    def stop(self, instance_id: str = "cli", *, run_id: str | None = None) -> dict[str, Any]:
         encoded = urllib.parse.quote(instance_id, safe="")
-        return self._request("POST", f"/api/maa/instances/{encoded}/tasks/stop")
+        try:
+            if run_id:
+                return self._request(
+                    "POST",
+                    f"/api/maa/instances/{encoded}/tasks/stop",
+                    {"run_id": run_id, "reason": "user"},
+                ) or {"ok": True}
+            return self._request("POST", f"/api/maa/instances/{encoded}/tasks/stop") or {"ok": True}
+        except CliError as exc:
+            # v0.2.6-beta.7+ StopRequest requires JSON body `{run_id, reason}`.
+            if exc.code == "host_http_error" and any(code in str(exc) for code in ("HTTP 400", "HTTP 415", "HTTP 422")):
+                return self._request(
+                    "POST",
+                    f"/api/maa/instances/{encoded}/tasks/stop",
+                    {"run_id": run_id or "", "reason": "user"},
+                ) or {"ok": True}
+            raise
+
+    def stop_all_instances(self) -> dict[str, Any]:
+        """Stop every instance currently reported as running on the host."""
+        st = self._request("GET", "/api/maa/state") or {}
+        insts = st.get("instances") if isinstance(st, dict) else {}
+        stopped: list[str] = []
+        errors: dict[str, str] = {}
+        if isinstance(insts, dict):
+            for inst_id, info in insts.items():
+                if isinstance(info, dict) and info.get("is_running"):
+                    try:
+                        self.stop(inst_id)
+                        stopped.append(inst_id)
+                    except Exception as exc:
+                        errors[inst_id] = str(exc)
+        return {"ok": not errors, "stopped_instances": stopped, **({"errors": errors} if errors else {})}
 
     def get_logs(self, instance_id: str | None = None) -> Any:
         all_logs = self._request("GET", "/api/logs") or {}
@@ -906,16 +1124,31 @@ class RemoteHostBackend:
     ) -> dict[str, Any]:
         encoded = urllib.parse.quote(instance_id, safe="")
         url = f"{self.base_url}/api/maa/instances/{encoded}/screenshot"
-        req = urllib.request.Request(url, method="GET")
-        try:
-            with self._opener.open(req, timeout=max(15.0, self.request_timeout)) as resp:
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                raw = resp.read()
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            raise CliError(f"host HTTP {exc.code} on GET screenshot: {err_body}", code="host_http_error") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise CliError(f"cannot reach MaaPetit host {self.base_url}: {exc}", code="host_unreachable") from exc
+        headers: dict[str, str] = {}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        ctype = ""
+        raw = b""
+        # v0.2.6-beta.7+ uses POST /screenshot; older hosts use GET /screenshot.
+        last_exc: Exception | None = None
+        for method in ("GET", "POST"):
+            req = urllib.request.Request(url, data=(b"" if method == "POST" else None), headers=headers, method=method)
+            try:
+                with self._opener.open(req, timeout=max(15.0, self.request_timeout)) as resp:
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    raw = resp.read()
+                    last_exc = None
+                    break
+            except urllib.error.HTTPError as exc:
+                if exc.code == 405 and method == "GET":
+                    last_exc = exc
+                    continue
+                err_body = exc.read().decode("utf-8", errors="replace")
+                raise CliError(f"host HTTP {exc.code} on {method} screenshot: {err_body}", code="host_http_error") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise CliError(f"cannot reach MaaPetit host {self.base_url}: {exc}", code="host_unreachable") from exc
+        if last_exc is not None:
+            raise CliError(f"host screenshot failed: {last_exc}", code="host_http_error") from last_exc
 
         if "application/json" in ctype:
             parsed = json.loads(raw.decode("utf-8", errors="replace"))
@@ -957,6 +1190,18 @@ class RemoteHostBackend:
             if hwnd is None:
                 found = self.discover_windows(interface, controller_name=ctrl["name"]).get("windows", [])
                 if not found:
+                    try:
+                        elev = self._request("GET", "/api/system/is-elevated", timeout=2.0)
+                        if isinstance(elev, dict) and elev.get("elevated") is False:
+                            raise CliError(
+                                "MaaPetit 宿主当前未以管理员权限运行（elevated=false），无法连接/控制管理员权限的《星布谷地》窗口。"
+                                "请关闭后以管理员身份打开 MaaPetit.exe，并在设置中开启「开机自启动 + 最小化到托盘」。",
+                                code="host_not_elevated",
+                            )
+                    except CliError:
+                        raise
+                    except Exception:
+                        pass
                     raise CliError("no matching game window reported by host", code="window_not_found")
                 hwnd = int(found[0]["handle"])
             cap_bit = _WIN32_SCREENCAP_BITS.get(win_cfg.get("screencap", "FramePool"), 2)
@@ -1125,6 +1370,30 @@ class RemoteHostBackend:
                 pass
 
         if self._is_local_loopback():
+            # 1) Prefer official v0.2.6-beta.7+ POST /api/maa/instances/:id/prepare {kind: "startGame"}.
+            encoded_id = urllib.parse.quote(instance_id, safe="")
+            try:
+                prep_resp = self._request(
+                    "POST",
+                    f"/api/maa/instances/{encoded_id}/prepare",
+                    {"kind": "startGame", "timeout": int(launch_timeout), "run": f"cli-{int(time.time())}"},
+                    timeout=max(self.request_timeout, launch_timeout + 30.0),
+                )
+                if isinstance(prep_resp, int) and prep_resp == 0:
+                    emit({"event": "start_game_host_completed", "exit_code": 0, "via": "prepare"})
+                    return True
+                if isinstance(prep_resp, dict) and prep_resp.get("ok"):
+                    emit({"event": "start_game_host_completed", "exit_code": prep_resp.get("exit_code", 0), "via": "prepare"})
+                    return True
+                if isinstance(prep_resp, str) and "<html" in prep_resp.lower():
+                    pass  # SPA fallback on pre-beta.7 hosts -> try custom endpoint next
+            except CliError as exc:
+                if exc.code == "host_http_error" and any(c in str(exc) for c in ("HTTP 401", "HTTP 404", "HTTP 405")):
+                    pass
+                else:
+                    raise
+
+            # 2) Try custom fork endpoint POST /api/maa/start-game.
             emit({"event": "start_game_host_pretask", "url": f"{self.base_url}/api/maa/start-game"})
             try:
                 resp = self._request(
@@ -1134,16 +1403,20 @@ class RemoteHostBackend:
                     timeout=max(self.request_timeout, launch_timeout + 30.0),
                 )
                 if isinstance(resp, dict) and resp.get("ok"):
-                    emit({"event": "start_game_host_completed", "exit_code": resp.get("exit_code", 0)})
+                    emit({"event": "start_game_host_completed", "exit_code": resp.get("exit_code", 0), "via": "start-game"})
                     return True
-                err_detail = resp.get("error") if isinstance(resp, dict) else resp
-                raise CliError(
-                    f"宿主启动游戏 pretask 失败（exit_code={resp.get('exit_code') if isinstance(resp, dict) else '?'}）：{err_detail or '请检查 logs/startup 日志'}",
-                    code="start_game_failed",
-                )
+                # Official pre-beta.7 Axum SPA fallback returns HTTP 200 HTML for unknown /api routes.
+                if isinstance(resp, str) and "<html" in resp.lower():
+                    pass
+                else:
+                    err_detail = resp.get("error") if isinstance(resp, dict) else resp
+                    raise CliError(
+                        f"宿主启动游戏 pretask 失败（exit_code={resp.get('exit_code') if isinstance(resp, dict) else '?'}）：{err_detail or '请检查 logs/startup 日志'}",
+                        code="start_game_failed",
+                    )
             except CliError as exc:
                 # Older MaaPetit.exe builds without /api/maa/start-game return 404; fall back to local launch.
-                if exc.code == "host_http_error" and "HTTP 404" in str(exc):
+                if exc.code == "host_http_error" and any(c in str(exc) for c in ("HTTP 401", "HTTP 404", "HTTP 405")):
                     pass
                 else:
                     raise
@@ -1258,6 +1531,7 @@ class RemoteHostBackend:
         stop_event: threading.Event | None = None,
         on_event: EventCallback | None = None,
         wait: bool = True,
+        replace_running: bool = True,
     ) -> dict[str, Any]:
         stop_flag = stop_event or threading.Event()
         emit = on_event or (lambda _ev: None)
@@ -1323,6 +1597,23 @@ class RemoteHostBackend:
 
         state = self._request("GET", "/api/maa/state") or {}
         inst_state = (state.get("instances") or {}).get(instance_id) or {}
+
+        # Auto-stop any lingering/focus-paused task on the target instance before submitting a new plan.
+        if inst_state.get("is_running") and replace_running:
+            emit({"event": "replacing_running_task", "instance_id": instance_id})
+            try:
+                self.stop(instance_id)
+            except Exception:
+                pass
+            stop_deadline = time.monotonic() + 5.0
+            while time.monotonic() < stop_deadline and not stop_flag.is_set():
+                st_chk = self._request("GET", "/api/maa/state") or {}
+                inst_chk = (st_chk.get("instances") or {}).get(instance_id) or {}
+                if not inst_chk.get("is_running"):
+                    state = st_chk
+                    inst_state = inst_chk
+                    break
+                time.sleep(0.08)
 
         # Reconnect when not connected OR when a fresh game window was just launched (or handle changed).
         need_connect = (not inst_state.get("connected")) or launched_new_window

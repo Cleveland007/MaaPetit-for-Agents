@@ -1647,11 +1647,11 @@ class TestIngredientSlotsOnUltrawide(unittest.TestCase):
         blue = tuple(int(c) for c in SLOT_SWATCH_BLUE_BGR)
         purple = tuple(int(c) for c in SLOT_SWATCH_PURPLE_BGR)
 
-        report = vision.inspect_slots(self._make_frame([normal, blue]))
+        report = vision.inspect_slots(self._make_frame([normal, blue]), max_quality="blue")
         self.assertTrue(report.allowed, report.blocked_reason)
         self.assertEqual([slot.rarity for slot in report.slots], ["normal", "blue"])
 
-        blocked = vision.inspect_slots(self._make_frame([normal, purple]))
+        blocked = vision.inspect_slots(self._make_frame([normal, purple]), max_quality="blue")
         self.assertFalse(blocked.allowed)
         self.assertEqual(blocked.blocked_reason, "purple_slot")
 

@@ -21,7 +21,8 @@ def _fl(name: str, value: str | None, doc: str) -> dict[str, Any]:
 
 COMMON_SPEC_FLAGS: list[dict[str, Any]] = [
     _fl("root", "path", "MaaPetit repository or runtime root (else MAAPETIT_ROOT / auto-detect)"),
-    _fl("host", "url", "Drive an existing MaaPetit Rust web_server.rs host (e.g. http://127.0.0.1:12701)"),
+    _fl("host", "url", "Drive an existing MaaPetit Rust HTTP host (e.g. http://127.0.0.1:12701)"),
+    _fl("host-token", "token", "Optional Bearer token for v0.2.6-beta.7+ paired HTTP hosts (else MAAPETIT_HOST_TOKEN / config/cli-host-token.json)"),
     _fl("controller", "name", "Controller profile from interface.json (e.g. petit_windows, petit_linux_gamescope)"),
     _fl("instance", "name", "Config page/instance name or ID (for reading saved options or --host targeting)"),
     _fl("timeout", "sec", "Execution or wait timeout in seconds"),
@@ -80,6 +81,10 @@ COMMAND_SPECS: list[dict[str, Any]] = [
             _fl("check", None, "Validate plan and compile pipeline_override + plan_sha256 without touching the game"),
             _fl("expect-sha256", "hex", "Only execute when compiled plan_sha256 matches this reviewed hash"),
             _fl("detach", None, "Start asynchronously in a supervised background worker and return job_id immediately"),
+            _fl("nowait", None, "Submit directly to --host and return immediately once accepted (~1-3s, host owns execution)"),
+            _fl("no-replace", None, "Do not auto-stop an already running/paused task on the target --host instance"),
+            _fl("focus-return", None, "Shortcut for --global-opt FocusLostBehavior=Return (auto-refocus game window)"),
+            _fl("focus-pause", None, "Shortcut for --global-opt FocusLostBehavior=Pause (pause whenever game loses focus)"),
             _fl("webhook", "url", "POST JSON completion summary to this HTTP URL when the run/job ends (ideal for QQ bots)"),
             _fl("stop-on-error", None, "Abort remaining queued tasks if any task fails"),
             _fl("all", None, "Allow running developer-only tasks"),
@@ -122,12 +127,33 @@ COMMAND_SPECS: list[dict[str, Any]] = [
     {
         "name": "stop",
         "effects": ["process", "game", "network"],
-        "usage": f"{CLI_NAME} stop [--force] [--wait sec] [--host url] [--instance name]",
+        "usage": f"{CLI_NAME} stop [--force] [--wait sec] [--host url] [--instance name] [--all-instances]",
         "flags": [
             _fl("force", None, "Force-kill running local detached workers if graceful stop does not finish"),
             _fl("wait", "sec", "Graceful stop wait timeout in seconds (default 5.0)"),
+            _fl("all-instances", None, "Stop every running instance on --host, not only the default 'cli' instance"),
         ],
         "summary": "Gracefully stop all running detached CLI jobs (and active tasks on --host when specified).",
+    },
+    {
+        "name": "logs",
+        "effects": ["read", "network"],
+        "usage": f"{CLI_NAME} logs --host url [--instance name] [--tail N]",
+        "flags": [
+            _fl("tail", "N", "Number of trailing log entries per instance (default 20)"),
+        ],
+        "summary": "Inspect recent UTF-8 host task logs and detect whether a running task is stuck on focus-lost pause.",
+    },
+    {
+        "name": "host",
+        "effects": ["read", "files", "network"],
+        "usage": f"{CLI_NAME} host status|always-on|sync|pair [code] [--host url] [--app-dir path]",
+        "flags": [
+            _fl("app-dir", "path", "Path to local MaaPetit-App directory for host sync"),
+            _fl("keep-auto-update", None, "In host sync: keep original version instead of pinning -local"),
+            _fl("device", "name", "Device label when pairing with a v0.2.6-beta.7+ host"),
+        ],
+        "summary": "Inspect host elevation/tray health, enable always-on tray mode, sync fork files to MaaPetit-App, or pair a host token.",
     },
     {
         "name": "stats",

@@ -59,6 +59,11 @@ _BOOL_FLAGS = {
     "check",
     "detach",
     "nowait",
+    "no-replace",
+    "focus-return",
+    "focus-pause",
+    "all-instances",
+    "keep-auto-update",
     "stop-on-error",
     "compact",
     "skill",
@@ -156,6 +161,11 @@ def _effective_host(flags: dict[str, Any]) -> str | None:
     return str(host).strip() or None
 
 
+def _effective_host_token(flags: dict[str, Any]) -> str | None:
+    tok = flags.get("host-token") or os.environ.get("MAAPETIT_HOST_TOKEN", "").strip()
+    return str(tok).strip() or None
+
+
 def _effective_webhook(flags: dict[str, Any]) -> str | None:
     url = flags.get("webhook") or os.environ.get("MAAPETIT_CLI_WEBHOOK", "").strip()
     return str(url).strip() or None
@@ -206,9 +216,11 @@ def _cmd_doctor(flags: dict[str, Any]) -> dict[str, Any]:
 
     host_status: dict[str, Any] | None = None
     host_ok = True
+    host_token = _effective_host_token(flags)
     if host:
         try:
-            host_status = RemoteHostBackend(host).ping()
+            rb = RemoteHostBackend(host, root=root, token=host_token)
+            host_status = {**rb.ping(), **rb.get_host_health()}
         except CliError as exc:
             host_ok = False
             host_status = {"reachable": False, "url": host, "error": str(exc)}
@@ -218,7 +230,7 @@ def _cmd_doctor(flags: dict[str, Any]) -> dict[str, Any]:
     if interface:
         if host and host_ok:
             try:
-                windows_info = RemoteHostBackend(host).discover_windows(interface, controller_name=ctrl_name)
+                windows_info = RemoteHostBackend(host, root=root, token=host_token).discover_windows(interface, controller_name=ctrl_name)
             except CliError as exc:
                 windows_info = {"error": str(exc)}
         elif maafw_info["available"]:
@@ -402,6 +414,12 @@ def _cmd_run(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
     plan_spec = _load_plan_spec(flags["plan"]) if flags.get("plan") is not None else None
     cli_task_opts = parse_opt_assignments(flags.get("opt") or [])
     cli_global_opts = parse_opt_assignments(flags.get("global-opt") or [])
+    if flags.get("focus-return") and flags.get("focus-pause"):
+        raise CliError("cannot combine --focus-return and --focus-pause", code="invalid_arguments")
+    if flags.get("focus-return"):
+        cli_global_opts["FocusLostBehavior"] = "Return"
+    elif flags.get("focus-pause"):
+        cli_global_opts["FocusLostBehavior"] = "Pause"
 
     raw_override = None
     if flags.get("override") is not None:
@@ -482,7 +500,7 @@ def _cmd_run(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
 
     try:
         if host:
-            result = RemoteHostBackend(host, root=root).run_plan(
+            result = RemoteHostBackend(host, root=root, token=_effective_host_token(flags)).run_plan(
                 root,
                 interface,
                 plan,
@@ -491,6 +509,7 @@ def _cmd_run(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
                 timeout=timeout,
                 stop_event=stop_event,
                 wait=not nowait,
+                replace_running=not bool(flags.get("no-replace")),
             )
         else:
             result = LocalMaafwBackend(root).run_plan(
@@ -539,7 +558,7 @@ def _cmd_screenshot(flags: dict[str, Any]) -> dict[str, Any]:
     host = _effective_host(flags)
     if host:
         root_opt = resolve_root(flags.get("root"))
-        rb = RemoteHostBackend(host, root=root_opt)
+        rb = RemoteHostBackend(host, root=root_opt, token=_effective_host_token(flags))
         rb.ensure_host_running(root_opt)
         return rb.capture_screenshot(
             instance_id=flags.get("instance") or "cli",
@@ -588,12 +607,74 @@ def _cmd_job(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
 
 def _cmd_stop(flags: dict[str, Any]) -> dict[str, Any]:
     wait_s = _as_float(flags.get("wait"), "wait") or 5.0
+    host = _effective_host(flags)
+    if host and flags.get("all-instances"):
+        root = resolve_root(flags.get("root"))
+        local_res = stop_all_jobs(force=bool(flags.get("force")), wait_s=wait_s, host=None, instance_id=None)
+        host_res = RemoteHostBackend(host, root=root, token=_effective_host_token(flags)).stop_all_instances()
+        return {
+            **local_res,
+            "ok": bool(local_res.get("ok") and host_res.get("ok")),
+            "host": host,
+            "host_stopped": host_res,
+        }
     return stop_all_jobs(
         force=bool(flags.get("force")),
         wait_s=wait_s,
-        host=_effective_host(flags),
+        host=host,
         instance_id=flags.get("instance"),
     )
+
+
+def _cmd_logs(flags: dict[str, Any]) -> dict[str, Any]:
+    host = _effective_host(flags)
+    if not host:
+        raise CliError("logs command requires --host (e.g. --host http://127.0.0.1:12701)", code="invalid_arguments")
+    root = resolve_root(flags.get("root"))
+    tail = _as_int(flags.get("tail"), "tail", default=20, min_val=1)
+    rb = RemoteHostBackend(host, root=root, token=_effective_host_token(flags))
+    return rb.get_logs_summary(instance_id=flags.get("instance"), tail=tail)
+
+
+def _cmd_host(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
+    sub = args[0] if args else "status"
+    root = resolve_root(flags.get("root"))
+    host = _effective_host(flags)
+
+    if sub == "sync":
+        import importlib.util
+
+        sync_script = root / "scripts" / "sync_to_app.py"
+        if not sync_script.is_file():
+            raise CliError(f"sync script not found: {sync_script}", code="sync_script_missing")
+        spec = importlib.util.spec_from_file_location("maapetit_sync_to_app", sync_script)
+        if spec is None or spec.loader is None:
+            raise CliError(f"unable to load sync script: {sync_script}", code="sync_script_invalid")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        app_dir = mod.resolve_app_dir(root, flags.get("app-dir"))
+        if app_dir is None:
+            raise CliError(
+                "未找到 MaaPetit-App 目录（可传 --app-dir 或设置环境变量 MAAPETIT_APP_DIR）。",
+                code="app_dir_not_found",
+            )
+        return mod.sync_to_app(root, app_dir, pin_local=not bool(flags.get("keep-auto-update")))
+
+    if not host:
+        raise CliError(f"host {sub} requires --host (e.g. --host http://127.0.0.1:12701)", code="invalid_arguments")
+
+    rb = RemoteHostBackend(host, root=root, token=_effective_host_token(flags))
+    if sub == "status":
+        return {"ok": True, **rb.get_host_health()}
+    if sub == "always-on":
+        return rb.enable_always_on()
+    if sub == "pair":
+        if len(args) < 2 or not args[1].strip():
+            raise CliError("missing pairing code (usage: maapetit-cli host pair <code> --host url)", code="invalid_arguments")
+        device = str(flags.get("device") or "maapetit-cli").strip() or "maapetit-cli"
+        return rb.pair(args[1].strip(), device=device)
+
+    raise CliError(f"unknown host subcommand: {sub} (expected status, always-on, sync, or pair)", code="invalid_arguments")
 
 
 def _cmd_stats(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
@@ -602,7 +683,8 @@ def _cmd_stats(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
         raise CliError(f"unknown stats kind: {kind} (expected fishing, account, or all)", code="invalid_arguments")
     host = _effective_host(flags)
     if host:
-        return {"ok": True, **RemoteHostBackend(host).get_stats(kind)}
+        root = resolve_root(flags.get("root"))
+        return {"ok": True, **RemoteHostBackend(host, root=root, token=_effective_host_token(flags)).get_stats(kind)}
     root = resolve_root(flags.get("root"))
     days = _as_int(flags.get("days"), "days", default=7, min_val=0)
     return _read_local_stats(root, kind, days=days, account=flags.get("account"))
@@ -767,6 +849,12 @@ def run_cli(argv: list[str]) -> tuple[int, dict[str, Any] | str, bool]:
             return (0 if res.get("ok") else 1), res, False
         if cmd == "stop":
             res = _cmd_stop(flags)
+            return (0 if res.get("ok") else 1), res, False
+        if cmd == "logs":
+            res = _cmd_logs(flags)
+            return (0 if res.get("ok") else 1), res, False
+        if cmd == "host":
+            res = _cmd_host(rest, flags)
             return (0 if res.get("ok") else 1), res, False
         if cmd == "stats":
             res = _cmd_stats(rest, flags)

@@ -48,6 +48,10 @@ class _FakeHostState:
         self.account_state = {"current_uid": "123456", "accounts": {"123456": {}}}
         self.webhook_payloads: list[dict] = []
         self.screenshot_png = b"\x89PNG\r\n\x1a\nFAKEPNGDATA"
+        self.elevated = True
+        self.config = {"settings": {"minimizeToTray": False, "webServerEnabled": True, "mirrorChyan": {"autoUpdate": True}}}
+        self.logs: dict[str, list[dict]] = {}
+        self.pair_tokens: dict[str, str] = {"123456": "tok-secret-abc"}
 
 
 def _start_fake_host(state: _FakeHostState) -> tuple[ThreadingHTTPServer, str]:
@@ -76,6 +80,21 @@ def _start_fake_host(state: _FakeHostState) -> tuple[ThreadingHTTPServer, str]:
         def do_GET(self) -> None:  # noqa: N802
             if self.path == "/ping":
                 self._send(200, "pong")
+                return
+            if self.path == "/api/heartbeat":
+                self._send(200, {"ok": True})
+                return
+            if self.path == "/api/system/is-elevated":
+                self._send(200, {"elevated": state.elevated})
+                return
+            if self.path == "/api/maa/initialized":
+                self._send(200, {"initialized": True, "version": "v5.14.2"})
+                return
+            if self.path == "/api/config":
+                self._send(200, state.config)
+                return
+            if self.path == "/api/logs":
+                self._send(200, state.logs)
                 return
             if self.path == "/api/maa/windows":
                 self._send(200, state.windows)
@@ -115,8 +134,25 @@ def _start_fake_host(state: _FakeHostState) -> tuple[ThreadingHTTPServer, str]:
                 return
             self._send(404, {"error": f"not found: {self.path}"})
 
+        def do_PUT(self) -> None:  # noqa: N802
+            body = self._read_json()
+            if self.path == "/api/config":
+                with state.lock:
+                    state.config = body
+                self._send(200, {"ok": True})
+                return
+            self._send(404, {"error": f"not found: {self.path}"})
+
         def do_POST(self) -> None:  # noqa: N802
             body = self._read_json()
+            if self.path == "/api/session/pair":
+                code = str((body or {}).get("code") or "")
+                tok = state.pair_tokens.get(code)
+                if tok:
+                    self._send(200, {"token": tok})
+                else:
+                    self._send(401, {"error": "invalid code"})
+                return
             if self.path == "/webhook":
                 with state.lock:
                     state.webhook_payloads.append(body)
@@ -776,6 +812,70 @@ class RemoteHostAndDetachedJobTests(unittest.TestCase):
         finally:
             server_hold.shutdown()
             server_hold.server_close()
+
+    def test_cli_pain_point_fixes_replace_focus_logs_host_and_elevation(self) -> None:
+        # 1. --focus-return compiles FocusLostBehavior=Return
+        code_chk, chk, _ = run_cli(["run", "fishing_coastal", "--focus-return", "--check", "--root", str(ROOT)])
+        self.assertEqual(code_chk, 0)
+        assert isinstance(chk, dict)
+        ov = chk["plan"]["tasks"][0]["pipeline_override"]
+        self.assertEqual(ov["MaaPetit_FocusLost"]["custom_action_param"]["mode"], "return")
+
+        state = _FakeHostState(hold_running_until_stop=True)
+        state.logs = {
+            "cli": [
+                {"timestamp": "2026-12-15T10:00:00Z", "message": "任务开始: 海岸巡逻自动钓鱼"},
+                {"timestamp": "2026-12-15T10:00:02Z", "message": "游戏已离开前台，任务暂停；切回星布谷地后自动继续。"},
+            ]
+        }
+        server, url = _start_fake_host(state)
+        try:
+            # 2. logs command detects focus_paused=True
+            l_code, l_res, _ = run_cli(["logs", "--host", url, "--tail", "5", "--root", str(ROOT)])
+            self.assertEqual(l_code, 0)
+            assert isinstance(l_res, dict)
+            self.assertTrue(l_res["focus_paused"])
+            self.assertIn("游戏已离开前台", l_res["focus_detail"])
+
+            # 3. host always-on flips minimizeToTray=True and autoUpdate=False
+            a_code, a_res, _ = run_cli(["host", "always-on", "--host", url, "--root", str(ROOT)])
+            self.assertEqual(a_code, 0)
+            assert isinstance(a_res, dict)
+            self.assertTrue(state.config["settings"]["minimizeToTray"])
+            self.assertFalse(state.config["settings"]["mirrorChyan"]["autoUpdate"])
+
+            # 4. host status reports elevated + minimize_to_tray + focus_paused
+            s_code, s_res, _ = run_cli(["host", "status", "--host", url, "--root", str(ROOT)])
+            self.assertEqual(s_code, 0)
+            assert isinstance(s_res, dict)
+            self.assertTrue(s_res["elevated"])
+            self.assertTrue(s_res["minimize_to_tray"])
+            self.assertTrue(s_res["focus_paused"])
+
+            # 5. run --nowait auto-stops an already-running instance before replacing it
+            r1_code, _, _ = run_cli(["run", "fishing_coastal", "--host", url, "--instance", "cli", "--nowait", "--root", str(ROOT)])
+            self.assertEqual(r1_code, 0)
+            self.assertEqual(state.stop_calls, [])
+            r2_code, _, _ = run_cli(["run", "fishing_coastal", "--host", url, "--instance", "cli", "--nowait", "--root", str(ROOT)])
+            self.assertEqual(r2_code, 0)
+            self.assertIn("cli", state.stop_calls)
+
+            # 6. stop --all-instances stops all running instances
+            st_code, st_res, _ = run_cli(["stop", "--host", url, "--all-instances", "--root", str(ROOT)])
+            self.assertEqual(st_code, 0)
+            assert isinstance(st_res, dict)
+            self.assertIn("cli", st_res["host_stopped"]["stopped_instances"])
+
+            # 7. Un-elevated host with no matching game window yields actionable host_not_elevated error
+            state.elevated = False
+            state.windows = []
+            e_code, e_res, _ = run_cli(["run", "fishing_coastal", "--host", url, "--instance", "new-inst", "--nowait", "--root", str(ROOT)])
+            self.assertEqual(e_code, 1)
+            assert isinstance(e_res, dict)
+            self.assertEqual(e_res["code"], "host_not_elevated")
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_local_stats_reads_fishing_and_account_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
