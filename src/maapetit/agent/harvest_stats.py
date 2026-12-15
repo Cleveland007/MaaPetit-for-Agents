@@ -39,6 +39,7 @@ from maapetit.agent.fishing_stats import (
     normalize_account_key,
 )
 from maapetit.agent.img_types import Frame
+from maapetit.agent.runtime_paths import data_directory
 from maapetit.paths import app_root
 
 ROOT = app_root()
@@ -50,7 +51,7 @@ STALE_RUNNING_GRACE_SECS = 600
 
 
 def harvest_stats_dir(root: Path | None = None) -> Path:
-    base = Path(root) if root is not None else ROOT
+    base = Path(root) if root is not None else data_directory(ROOT)
     return base / "config" / "harvest_stats"
 
 
@@ -823,7 +824,7 @@ class HarvestSessionTracker:
     ) -> str:
         if self.account_key == "default" and not self._flushed_once:
             active_resolver = resolver if resolver is not None else self._account_resolver
-            raw_detected = detect_account_key(runtime, frame=frame)
+            raw_detected = detect_account_key(runtime, frame=frame, root=self.root)
             detected = active_resolver.resolve(raw_detected)
             if detected:
                 self.bind_account_key(detected)

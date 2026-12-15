@@ -4,13 +4,15 @@ MaaPetit organizes automation into independent tasks grouped inside preset tabs.
 
 ## Built-in Presets
 
-New installations open with four preset tabs on the top bar:
+Click `+` on the top bar to create a tab from a built-in preset:
 
 | Preset Tab | Default Tasks Included | Typical Use |
 | --- | --- | --- |
 | **Daily Claims** | `Claim Mailbox`, `Event Center Check-In & Rewards`, `Claim Loomi Footprints`, `Claim Encyclopedia`, plus `Close Game` (unchecked by default) | One-click daily check-ins after the `06:00` server reset |
-| **Spot Auto-Fishing** | `Spot Auto-Fishing` | Fixed-spot fishing at freshwater rivers, ponds, or Galactic Bazaar pools |
+| **Pond Auto-Fishing** | `Pond Auto-Fishing` | Follow a [white line along the pond bank](pond-fishing.md) and cast at fish shadows |
+| **Auto-Cooking** | `Auto-Cooking` | Cook common ingredients in batches at a stove |
 | **Coastal Patrol Fishing** | `Coastal Patrol Auto-Fishing` | Hands-free shoreline patrol along home-planet or island beaches |
+| **Auto Tree Chopping** | `Auto Tree Chopping` | Follow a [white-line route](tree-chopping.md) and chop trees at marked spots |
 | **Bazaar Bridge Fishing** | `Galactic Bazaar Bridge Auto-Fishing` | Four-corner H-route patrol on the Galactic Bazaar canal arch bridge |
 
 Click `+` (**New Tab**) on the tab bar to create additional tabs for separate routines. Right-click any tab to rename, duplicate, reorder, or share it via **Export Config** and **Import Config** (clipboard text or `.txt` file).
@@ -39,7 +41,7 @@ Once the main HUD is stable after returning home, the default route moves backwa
 
 Click **Add Task** on the bottom bar to append tasks from four feature groups (**Daily Claims**, **Game Control**, **Fishing, Cooking & Chopping**, and **Experimental Tasks**), **Pre-tasks**, or **Special Tasks**:
 
-![Add Task panel](../../../images/add-task.png)
+![Add Task panel](../../../images/add-task-en.png)
 
 Built-in **Special Tasks** let you chain custom workflow steps between game tasks:
 
@@ -58,7 +60,9 @@ Add these from **Add Task -> Game Control** (or **Pre-tasks**) for end-to-end un
 ## Schedules & Run Result Notifications
 
 - **Scheduled Tasks**: Click **Schedule** on the bottom bar to add one or more policies by **Repeat Days** and **Start Time** (evaluated in your PC's local timezone). Keep MaaPetit open or enable **Settings -> General -> Minimize to tray on close**. To run tasks automatically after Windows boots, configure **Launch at startup** and **Auto-execute on startup** under **Settings -> General**.
-- **Run result notifications** are available under **Settings → Notifications** in the desktop app. Add a Custom Webhook (POST JSON) or a QQ Bot and choose when to send results. Upgrading removes legacy GET endpoints without converting them to new channels.
+- **Automatic notifications** are off by default under **Settings → Notifications** on desktop. Choose whether to report runs with no recorded failures, task or scheduled start failures, and manual stops. Adding a QQ Bot or Custom Webhook (POST JSON) enables the master switch and may resume other automatic channels. Upgrades still remove legacy GET addresses.
+- **Channels and tests**. WeChat ClawBot, QQ Bot and Webhook share the report settings. WeChat shows linking and automatic delivery separately. Desktop checks the Webhook URL, headers and JSON template locally. Fix any format errors before testing. No connectivity probe runs. You can test an available channel even with automatic delivery off. Locked channels retain their settings and cannot be tested. Follow the recovery notice. The latest client result covers manual tests and subscription alerts in this session only. Host reports are excluded. Web hides credentials. Check automatic recipients on desktop. Acceptance does not confirm delivery.
+- **Content and intervals**. The plain text, QQ Markdown and default Webhook previews use a local example and send nothing. The catch example follows the host language. The system language setting uses Simplified Chinese for this alert. Detail and fishing statistics affect reports. Use **Open task** beside each numbered fishing task in the current profile to edit its interval. On desktop, use the two Aggregator shortcuts to manage shopping and peak price alerts. This version supports WeChat for run reports, fishing progress and special catch alerts. Shopping and price reminders currently use QQ Bot and Webhook only. System Notification and Webhook queue actions remain independent.
 
 | Only legacy GET configured | Other channels configured |
 | --- | --- |
@@ -67,7 +71,8 @@ Add these from **Add Task -> Game Control** (or **Pre-tasks**) for end-to-end un
 ## Feature Guides
 
 - [Daily Claims & Auto-Navigation](daily.md): Mailbox, Event Center, Loomi Footprints, Encyclopedia, Galactic Bazaar social claims, gift codes, and 3D beacon navigation.
-- [Auto-Fishing](fishing.md): Coastal Patrol, Bazaar Bridge, and Spot fishing modes, golden-rim filters, radiant catch tracking, and safe auto-eat.
+- [Auto-Fishing](fishing.md): Coastal Patrol, Pond Auto-Fishing, and Bazaar Bridge fishing modes, golden-rim filters, radiant catch tracking, and safe auto-eat.
+- [Pond Auto-Fishing](pond-fishing.md): Pondside white-line patrol track layout, closed-loop best practices, options, and troubleshooting.
 - [Auto-Cooking](cooking.md): Batch stovetop cooking with configurable ingredient quality ranges and confirmation handling.
 - [Auto Tree Chopping](tree-chopping.md): Chops trees along a white-line route; route layout and options.
 - [Resident Assist (11 Items)](resident-assist.md): Lightweight helpers for manual exploration, global hotkeys, dialogue menu protection, and pickup filters.

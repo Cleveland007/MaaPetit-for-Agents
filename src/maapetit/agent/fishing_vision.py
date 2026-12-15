@@ -32,7 +32,8 @@ from maapetit.agent.fish_rarity import (
     normalize_fish_lookup_name,
     resolve_truncated_fish_name,
 )
-from maapetit.agent.game_view import scale_bottom_anchored_roi
+from maapetit.agent.game_view import hud_roi, scale_bottom_anchored_roi
+from maapetit.agent.vision import anisotropic_scale
 from maapetit.paths import app_root
 
 if TYPE_CHECKING:
@@ -725,9 +726,11 @@ DEFAULT_RADIANT_SCREENSHOT_DIR = Path("config/fishing_screenshots")
 
 
 def radiant_screenshot_dir(value: object) -> Path:
+    from maapetit.agent.runtime_paths import data_directory
+
     configured = value.strip() if isinstance(value, str) else ""
     directory = Path(configured).expanduser() if configured else DEFAULT_RADIANT_SCREENSHOT_DIR
-    return directory if directory.is_absolute() else app_root() / directory
+    return directory if directory.is_absolute() else data_directory(app_root()) / directory
 
 
 def _save_radiant_screenshot(
@@ -1317,7 +1320,9 @@ class ReelBackgroundModel:
         return aligned
 
 
-def tool_tab_match_scores(frame: Frame, template: Frame) -> tuple[float, float]:
+def tool_tab_match_scores(
+    frame: Frame, template: Frame, *, roi: tuple[int, int, int, int] = TOOL_TAB_ROI,
+) -> tuple[float, float]:
     """Match the idle Tab badge, allowing the equipped tool to change above the keycap."""
     def scores(crop: Frame, tpl: Frame) -> tuple[float, float]:
         th, tw = tpl.shape[:2]
@@ -1329,7 +1334,7 @@ def tool_tab_match_scores(frame: Frame, template: Frame) -> tuple[float, float]:
         sq = 1.0 - float(cv2.matchTemplate(patch, tpl, cv2.TM_SQDIFF_NORMED)[0, 0])
         return float(cc), sq
 
-    x, y, w, h = TOOL_TAB_ROI
+    x, y, w, h = roi
     full_scores = scores(frame[y:y + h, x:x + w], template)
     if full_scores[0] >= TOOL_TAB_CC_THRESHOLD and full_scores[1] >= TOOL_TAB_SQ_THRESHOLD:
         return full_scores
@@ -1340,7 +1345,9 @@ def tool_tab_match_scores(frame: Frame, template: Frame) -> tuple[float, float]:
     kh, kw = key_cap.shape[:2]
     if kh == 0:
         return full_scores
-    crop = frame[y:660, x:]
+    # A larger tool above the keycap pushes it below the nominal ROI, so keep the
+    # original 660 px vertical slack while still honouring the mapped HUD x range.
+    crop = frame[y:min(660, frame.shape[0]), x:min(frame.shape[1], x + w)]
     for scale in (1.0, 0.90, 1.10):
         tpl = key_cap if scale == 1.0 else cv2.resize(key_cap, (kw, round(kh * scale)))
         cc, sq = scores(crop, tpl)
@@ -1352,9 +1359,17 @@ def tool_tab_match_scores(frame: Frame, template: Frame) -> tuple[float, float]:
 class FishingVision:
     """Fast local OpenCV detectors for 《星布谷地》 fishing cues (1280x720)."""
 
-    def __init__(self, image_root: Path = RESOURCE / "image" / "fishing", *, fullscreen: bool = False):
+    def __init__(
+        self,
+        image_root: Path = RESOURCE / "image" / "fishing",
+        *,
+        fullscreen: bool = False,
+        horizontal_scale_fn: Callable[[], float] | None = None,
+    ):
         self._fullscreen = fullscreen
         self._image_root = image_root
+        self._horizontal_scale_fn = horizontal_scale_fn
+        self._horizontal_scale = 1.0
         self._bite_templates: list[tuple[float, Frame]] = []
         self._bite_templates_half: list[tuple[float, Frame]] = []
         self._max_bite_dim: int = 32
@@ -1363,6 +1378,20 @@ class FishingVision:
         self._wheel_rod_mask: Frame | None = None
         self._wheel_rod_templates: list[Frame] = []
         self._load_templates()
+
+    def _sync_horizontal_scale(self) -> None:
+        """Reload templates when the ultrawide horizontal squeeze changes.
+
+        Templates are calibrated on 1280x720. An ultrawide capture squeezed back to 1280
+        leaves every glyph `horizontal_scale` narrower, so the same squeeze is baked into
+        the templates. Vision objects are built before the first screenshot, hence the
+        lazy check instead of a constructor argument.
+        """
+        scale_fn = self._horizontal_scale_fn
+        scale = float(scale_fn()) if scale_fn is not None else 1.0
+        if abs(scale - self._horizontal_scale) > 1e-3:
+            self._horizontal_scale = scale
+            self._load_templates()
 
     def _load_bgr(self, filename: str) -> Frame | None:
         path = self._image_root / filename
@@ -1383,15 +1412,26 @@ class FishingVision:
         return np.ascontiguousarray(raw)
 
     def _load_templates(self) -> None:
+        hx = self._horizontal_scale
+        self._bite_templates.clear()
+        self._bite_templates_half.clear()
+        self._rod_action_templates = []
+        self._wheel_rod_templates = []
+        self._tool_tab = None
+        self._wheel_rod_mask = None
         bite = self._load_bgr("bite_icon.png")
         if bite is not None:
             bh, bw = bite.shape[:2]
             max_dim = 0
             for scale in BITE_SCALES:
-                sw = max(8, int(round(bw * scale)))
+                sw = max(8, int(round(bw * scale * hx)))
                 sh = max(8, int(round(bh * scale)))
-                interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
-                scaled = bite if abs(scale - 1.0) < 1e-6 else cv2.resize(bite, (sw, sh), interpolation=interp)
+                interp = cv2.INTER_AREA if scale < 1.0 or hx < 1.0 else cv2.INTER_CUBIC
+                scaled = (
+                    bite
+                    if (sw, sh) == (bw, bh)
+                    else cv2.resize(bite, (sw, sh), interpolation=interp)
+                )
                 scaled_c = np.ascontiguousarray(scaled)
                 self._bite_templates.append((scale, scaled_c))
                 max_dim = max(max_dim, sw, sh)
@@ -1402,26 +1442,20 @@ class FishingVision:
             if max_dim > 0:
                 self._max_bite_dim = max_dim
         self._tool_tab = self._load_bgr("tool_tab.png")
+        if self._tool_tab is not None and abs(hx - 1.0) > 1e-3:
+            th, tw = self._tool_tab.shape[:2]
+            self._tool_tab = np.ascontiguousarray(cv2.resize(
+                self._tool_tab, (max(1, int(round(tw * hx))), th), interpolation=cv2.INTER_AREA))
         rod_action = self._load_gray("rod_action_icon.png")
         if rod_action is not None:
             self._rod_action_templates = [
-                rod_action if scale == 1.0 else
-                cv2.resize(rod_action, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-                for scale in ROD_ACTION_SCALES
+                anisotropic_scale(rod_action, scale, hx) for scale in ROD_ACTION_SCALES
             ]
         wheel_rod = self._load_gray("wheel_rod_icon.png")
         self._wheel_rod_mask = wheel_rod
         if wheel_rod is not None:
             self._wheel_rod_templates = [
-                wheel_rod if scale == 1.0 else
-                cv2.resize(
-                    wheel_rod,
-                    None,
-                    fx=scale,
-                    fy=scale,
-                    interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC,
-                )
-                for scale in WHEEL_ROD_SCALES
+                anisotropic_scale(wheel_rod, scale, hx) for scale in WHEEL_ROD_SCALES
             ]
 
     @property
@@ -1479,6 +1513,7 @@ class FishingVision:
         """
         if not self._bite_templates:
             return None
+        self._sync_horizontal_scale()
         rx, ry, rw, rh = BITE_SEARCH_ROI
         crop = frame[ry : ry + rh, rx : rx + rw]
         ch, cw = crop.shape[:2]
@@ -1582,9 +1617,12 @@ class FishingVision:
         return best
 
     def tool_tab_scores(self, frame: Frame) -> tuple[float, float]:
+        self._sync_horizontal_scale()
         if self._tool_tab is None:
             return (0.0, 0.0)
-        return tool_tab_match_scores(frame, self._tool_tab)
+        return tool_tab_match_scores(
+            frame, self._tool_tab, roi=hud_roi(TOOL_TAB_ROI, self._horizontal_scale),
+        )
 
     def is_tool_visible(
         self,
@@ -1599,7 +1637,10 @@ class FishingVision:
             if cc_score >= TOOL_TAB_CC_THRESHOLD and sq_score >= TOOL_TAB_SQ_THRESHOLD:
                 return True
         if allow_ocr and runtime is not None:
-            hits = runtime.ocr(roi=TOOL_TAB_ROI, frame=frame)
+            self._sync_horizontal_scale()
+            hits = runtime.ocr(
+                roi=hud_roi(TOOL_TAB_ROI, self._horizontal_scale), frame=frame,
+            )
             for hit in hits:
                 if "tab" in hit.text.lower():
                     return True
@@ -1615,7 +1656,8 @@ class FishingVision:
         """Match the skin-independent bottom-right white fishing-rod action silhouette."""
         if not self._rod_action_templates:
             return 0.0
-        rx, ry, rw, rh = roi
+        self._sync_horizontal_scale()
+        rx, ry, rw, rh = hud_roi(roi, self._horizontal_scale)
         crop = frame[ry : ry + rh, rx : rx + rw]
         if not crop.size:
             return 0.0
@@ -1708,6 +1750,7 @@ class FishingVision:
 
     def find_wheel_rod_slot(self, frame: Frame) -> tuple[int, int] | None:
         """Locate the fishing rod icon inside an open Tab radial tool wheel (1280x720)."""
+        self._sync_horizontal_scale()
         templates = self._wheel_rod_templates
         if not templates:
             if self._wheel_rod_mask is None:
@@ -3221,6 +3264,51 @@ def _default_friend_summary_close_xy(runtime: RuntimeProtocol) -> tuple[int, int
     return (cx, int(round(360 + (cy - 360) * v)))
 
 
+def _fishing_menu_kind(hits: Sequence[OCRHit]) -> str | None:
+    kind = _matches_blocking_overlay_texts(h.text for h in hits)
+    if kind == "phone_menu":
+        left = "".join(h.text for h in hits if h.box[0] < 560)
+        return kind if sum(kw in left for kw in PHONE_MENU_APP_KEYWORDS) >= 2 else None
+    return kind if kind == "quick_food_panel" else None
+
+
+def _dismiss_fishing_menu(runtime: RuntimeProtocol, kind: str, frame: Frame) -> tuple[bool, Frame]:
+    """Esc toggles the phone on an idle HUD. Never repeat it from a closing animation."""
+    def current_menu(img: Frame) -> str | None:
+        if _is_map_blocking(runtime, img):
+            return None
+        modal = runtime.ocr(roi=BLOCKING_MODAL_ROI, frame=img)
+        prompt = runtime.ocr(roi=BLOCKING_PROMPT_ROI, frame=img)
+        return _fishing_menu_kind([*modal, *prompt])
+
+    # The caller's initial frame can predate a manual dismissal or an earlier auto-eat Esc.
+    runtime.sleep(0.25)
+    if runtime.stopped:
+        return False, frame
+    live = runtime.capture()
+    if current_menu(live) != kind or runtime.stopped:
+        return False, live
+    label = "手机菜单" if kind == "phone_menu" else "快捷食物/背包栏"
+    if not runtime.press_key("menu", post_delay=0.0):
+        runtime.log(f"{label}关闭按键发送失败。", detail=True)
+        return False, live
+    # FramePool can still return the pre-Esc frame after 600 ms. Observe only, even if
+    # the next frame looks like a different overlay. Never chain Esc in this pass.
+    absent = 0
+    for _ in range(7):
+        runtime.sleep(0.30)
+        if runtime.stopped:
+            return False, live
+        live = runtime.capture()
+        observed = current_menu(live)
+        absent = absent + 1 if observed is None else 0
+        if absent >= 2:
+            runtime.log(f"已按 Esc，连续两帧未见{label}，恢复钓鱼。", detail=True)
+            return True, live
+    runtime.log(f"按 Esc 后仍未确认{label}消失，本轮不再按键。", detail=True)
+    return False, live
+
+
 def dismiss_fishing_blocking_popup(
     runtime: RuntimeProtocol,
     frame: Frame | None = None,
@@ -3285,14 +3373,8 @@ def dismiss_fishing_blocking_popup(
             prompt_click_xy = _find_safe_prompt_click_xy(prompt_hits)
             if kind == "guide_confirm":
                 guide_click_xy = _find_guide_confirm_click_xy((*prompt_hits, *modal_hits))
-            if kind == "phone_menu":
-                left_joined = "".join(
-                    h.text
-                    for h in modal_hits
-                    if h.box[0] < 560
-                )
-                if sum(1 for kw in PHONE_MENU_APP_KEYWORDS if kw in left_joined) < 2:
-                    kind = None
+            if kind in ("phone_menu", "quick_food_panel"):
+                kind = _fishing_menu_kind([*modal_hits, *prompt_hits])
         if kind is None:
             # A pill was seen but no safe acknowledgement label was read: never click blindly.
             if not guide_hint_logged and detect_guide_confirm_popup(curr) is not None:
@@ -3334,14 +3416,8 @@ def dismiss_fishing_blocking_popup(
             continue
 
         if kind in ("phone_menu", "quick_food_panel"):
-            prev_overlay_kind = None
-            same_overlay_attempts = 0
-            runtime.press_key(VK_ESCAPE, post_delay=0.60)
-            dismissed_any = True
-            label = "手机菜单" if kind == "phone_menu" else "快捷食物/背包栏"
-            runtime.log(f"检测到{label}处于打开状态，已自动按 Esc 关闭并继续挂机。", detail=True)
-            curr = runtime.capture()
-            continue
+            closed, curr = _dismiss_fishing_menu(runtime, kind, curr)
+            return dismissed_any or closed, curr
 
         if kind == "friend_summary":
             prev_overlay_kind = None

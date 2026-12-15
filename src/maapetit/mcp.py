@@ -18,11 +18,13 @@ import sys
 import tempfile
 from uuid import uuid4
 
+from maapetit.agent.runtime_paths import data_directory
 from maapetit.paths import app_root
 
 ROOT = app_root()
-CONFIG = ROOT / "config" / "mxu-MaaPetit.json"
-BACKUPS = ROOT / "config" / "ai-backups"
+DATA_DIR = data_directory(ROOT)
+CONFIG = DATA_DIR / "config" / "mxu-MaaPetit.json"
+BACKUPS = DATA_DIR / "config" / "ai-backups"
 MANUAL = ROOT / "docs" / "manual.md"
 _DEFAULT_MANUAL = MANUAL
 PROTOCOL_VERSION = "2025-06-18"
@@ -35,6 +37,10 @@ LINUX_APP_NAMES = {"maapetit", "mxu"}
 
 class ToolError(Exception):
     """A problem the AI can explain to the user or correct."""
+
+
+class InvalidParamsError(Exception):
+    """The request parameters cannot be passed to an MCP method."""
 
 
 def read_json(path):
@@ -175,22 +181,44 @@ def _linux_running(proc_root=Path("/proc")):
     return False
 
 
+def _macos_running():
+    """Detect whether the MaaPetit desktop client is running on macOS."""
+    try:
+        res = subprocess.run(
+            ["/bin/ps", "-axo", "comm="],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if res.returncode != 0:
+        return True
+    for line in res.stdout.splitlines():
+        name = Path(line.strip()).name.lower()
+        if name in LINUX_APP_NAMES:
+            return True
+    return False
+
+
 def running():
     """Whether the app holds the config. Unknown counts as running, so writes stay safe."""
     if os.name == "nt":
         try:
+            # tasklist can use the Windows code page even in Python's UTF-8 mode.
+            # Only the ASCII image name is needed, so keep the output as bytes.
             res = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq MaaPetit.exe", "/NH"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, timeout=10,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
         except (OSError, subprocess.SubprocessError):
             return True
-        if res.returncode != 0:
+        if res.returncode != 0 or not res.stdout:
             return True
-        return "maapetit.exe" in res.stdout.lower()
+        return b"maapetit.exe" in res.stdout.lower()
     if sys.platform.startswith("linux"):
         return _linux_running()
+    if sys.platform == "darwin":
+        return _macos_running()
     return True
 
 
@@ -332,7 +360,7 @@ def get_setup_status(_):
         "version": interface["version"], "app_running": is_running, "config_exists": config is not None,
         "can_write": ALLOW_WRITE and not is_running and config is not None, "write_enabled": ALLOW_WRITE,
         "first_run_notice_confirmed": False, "pages": [],
-        "requirements": ["游戏画面为 16:9 窗口模式，推荐 1920×1080 或 1280×720",
+        "requirements": ["游戏画面为 16:9 窗口模式（推荐 1920×1080 或 1280×720）、16:10 全屏或 21:9 超宽屏；画面配置会按窗口分辨率自动识别",
                          "若游戏以管理员权限运行，请同样以管理员权限启动 MaaPetit",
                          "核对「设置 → 任务设置 → 游戏键位与对话辅助」符合当前操作习惯",
                          "所选任务涉及的界面或地图功能（如星空街市、足迹手册）已在游戏内解锁"],
@@ -673,7 +701,12 @@ def schema(name, entry):
 
 
 def handle(message):
-    method, params = message.get("method"), message.get("params") or {}
+    method = message.get("method")
+    params = message.get("params")
+    if params is None:
+        params = {}
+    elif not isinstance(params, dict):
+        raise InvalidParamsError("params must be an object")
     if method == "initialize":
         return {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
                 "serverInfo": {"name": "maapetit", "version": load_interface()["version"]},
@@ -683,11 +716,25 @@ def handle(message):
     if method == "tools/list":
         return {"tools": [schema(name, entry) for name, entry in tools().items()]}
     if method == "tools/call":
-        entry = tools().get(params.get("name"))
+        name = params.get("name")
+        if not isinstance(name, str):
+            return text_result("工具名 name 需要是字符串。", True)
+        entry = tools().get(name)
         if not entry:
-            return text_result(f"没有工具 {params.get('name')}。", True)
+            return text_result(f"没有工具 {name}。", True)
+        arguments = params.get("arguments")
+        if arguments is None:
+            arguments = {}
+        elif not isinstance(arguments, dict):
+            return text_result("工具参数 arguments 需要是 JSON 对象。", True)
+        handler, _, properties, required = entry
+        for key, value in arguments.items():
+            if value is None and key not in required:
+                continue  # Optional page and section accept null as their default.
+            if properties.get(key, {}).get("type") == "string" and not isinstance(value, str):
+                return text_result(f"{key} 需要是字符串。", True)
         try:
-            return text_result(json.dumps(entry[0](params.get("arguments") or {}), ensure_ascii=False, indent=2))
+            return text_result(json.dumps(handler(arguments), ensure_ascii=False, indent=2))
         except ToolError as error:
             return text_result(str(error), True)
         except KeyError as error:
@@ -718,11 +765,13 @@ def main():
             message = json.loads(line)
         except ValueError:
             continue
-        if "id" not in message:
-            continue  # Notifications need no reply.
+        if not isinstance(message, dict) or "id" not in message:
+            continue  # Ignore non-object frames and notifications.
         reply = {"jsonrpc": "2.0", "id": message["id"]}
         try:
             reply["result"] = handle(message)
+        except InvalidParamsError as error:
+            reply["error"] = {"code": -32602, "message": str(error)}
         except LookupError:
             reply["error"] = {"code": -32601, "message": f"Method not found: {message.get('method')}"}
         print(json.dumps(reply, ensure_ascii=False), flush=True)

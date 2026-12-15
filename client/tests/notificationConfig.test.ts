@@ -68,6 +68,29 @@ describe('external notification config migration and normalization', () => {
     expect(optedOut.delivery.sendOnRadiantCatch).toBe(false);
   });
 
+  it.each([undefined, true, false])('round trips radiant preference %s without changing a locked channel', initial => {
+    const locked = [{
+      field: 'headers', reason: 'keyMissing',
+      scope: { kind: 'externalNotification', channelId: 'stable', index: 0 },
+    }] as const;
+    const configs = [{
+      id: 'stable', type: 'customWebhook' as const, url: 'https://example.invalid',
+      headers: 'enc:v2:fixture', body: '{}', enabled: false,
+    }];
+    const delivery = { ...defaultExternalNotificationSettings.delivery };
+    if (initial === undefined) delete delivery.sendOnRadiantCatch;
+    else delivery.sendOnRadiantCatch = initial;
+    const loaded = loadExternalNotificationSettings({ externalNotification: { delivery, configs } }, undefined, locked);
+    expect(loaded.delivery.sendOnRadiantCatch).toBe(initial !== false);
+    for (const value of [initial !== false, initial === false]) {
+      loaded.delivery.sendOnRadiantCatch = value;
+      const saved = serializeExternalNotificationSettings(loaded, locked);
+      const restored = loadExternalNotificationSettings({ externalNotification: saved }, undefined, locked);
+      expect(restored.configs).toEqual(configs);
+      expect(restored.delivery).toEqual({ ...delivery, sendOnRadiantCatch: value });
+    }
+  });
+
   it('preserves the order and delivery preferences of remaining channels', () => {
     const mixed = {
       externalNotification: {
@@ -235,4 +258,19 @@ it('keeps manual stop notifications off by default and persists opt-in', () => {
   settings.delivery.sendWhenStopped = true;
   const externalNotification = serializeExternalNotificationSettings(settings);
   expect(loadExternalNotificationSettings({ externalNotification }).delivery.sendWhenStopped).toBe(true);
+});
+
+it('round-trips an explicit channel opt-out while leaving absent and malformed flags unset', () => {
+  const old = { id: 'old', type: 'customWebhook', url: 'https://example.org', headers: '', body: '' } as const;
+  const qq = { id: 'qq', type: 'qqBot', appId: '', appSecret: '', userOpenid: '', enabled: false } as const;
+  const malformed = { ...old, id: 'malformed', enabled: 'false' };
+  const runtime = loadExternalNotificationSettings({
+    externalNotification: {
+      ...defaultExternalNotificationSettings,
+      configs: [old, qq, malformed],
+    } as unknown as ExternalNotificationSettings,
+  });
+  const saved = serializeExternalNotificationSettings(runtime);
+  expect(saved.configs.map((config) => config.enabled)).toEqual([undefined, false, undefined]);
+  expect(loadExternalNotificationSettings({ externalNotification: saved })).toEqual(runtime);
 });
