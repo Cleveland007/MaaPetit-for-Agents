@@ -58,6 +58,7 @@ _BOOL_FLAGS = {
     "all",
     "check",
     "detach",
+    "nowait",
     "stop-on-error",
     "compact",
     "skill",
@@ -446,6 +447,13 @@ def _cmd_run(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
     instance_id = flags.get("instance") or "cli"
     window = flags.get("window")
 
+    nowait = bool(flags.get("nowait"))
+    if nowait and not host:
+        raise CliError(
+            "--nowait requires --host (remote MaaPetit host owns the background task)",
+            code="invalid_arguments",
+        )
+
     if flags.get("detach"):
         return spawn_detached_job(
             root=root,
@@ -482,6 +490,7 @@ def _cmd_run(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
                 window_selector=window,
                 timeout=timeout,
                 stop_event=stop_event,
+                wait=not nowait,
             )
         else:
             result = LocalMaafwBackend(root).run_plan(

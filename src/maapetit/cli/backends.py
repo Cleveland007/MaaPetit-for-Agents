@@ -675,6 +675,12 @@ class RemoteHostBackend:
         self.base_url = host_url.rstrip("/")
         self.request_timeout = request_timeout
         self.root = root
+        # Bypass Windows system proxy / Clash lookups on local loopback (2-5x faster per request).
+        self._opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if self._is_local_loopback()
+            else urllib.request.build_opener()
+        )
 
     def _is_local_loopback(self) -> bool:
         try:
@@ -714,12 +720,23 @@ class RemoteHostBackend:
             pass
 
     def _probe_ping(self, *, timeout_s: float = 1.5) -> bool:
-        req = urllib.request.Request(f"{self.base_url}/ping", method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                return 200 <= getattr(resp, "status", 200) < 500
-        except Exception:
-            return False
+        for path in ("/api/heartbeat", "/ping"):
+            req = urllib.request.Request(f"{self.base_url}{path}", method="GET")
+            try:
+                with self._opener.open(req, timeout=timeout_s) as resp:
+                    status = getattr(resp, "status", 200)
+                    if 200 <= status < 400:
+                        return True
+                    if status == 404 and path == "/api/heartbeat":
+                        continue
+                    return status < 500
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404 and path == "/api/heartbeat":
+                    continue
+                return 200 <= exc.code < 500
+            except Exception:
+                return False
+        return False
 
     def ensure_host_running(
         self,
@@ -782,7 +799,7 @@ class RemoteHostBackend:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.request_timeout) as resp:
+            with self._opener.open(req, timeout=timeout or self.request_timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 if not raw:
                     return None
@@ -805,7 +822,13 @@ class RemoteHostBackend:
 
     def ping(self) -> dict[str, Any]:
         t0 = time.monotonic()
-        pong = self._request("GET", "/ping")
+        try:
+            pong = self._request("GET", "/api/heartbeat")
+        except CliError as exc:
+            if exc.code == "host_http_error" and "HTTP 404" in str(exc):
+                pong = self._request("GET", "/ping")
+            else:
+                raise
         state = self._request("GET", "/api/maa/state")
         return {
             "reachable": True,
@@ -885,7 +908,7 @@ class RemoteHostBackend:
         url = f"{self.base_url}/api/maa/instances/{encoded}/screenshot"
         req = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=max(15.0, self.request_timeout)) as resp:
+            with self._opener.open(req, timeout=max(15.0, self.request_timeout)) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
@@ -1234,6 +1257,7 @@ class RemoteHostBackend:
         timeout: float | None = None,
         stop_event: threading.Event | None = None,
         on_event: EventCallback | None = None,
+        wait: bool = True,
     ) -> dict[str, Any]:
         stop_flag = stop_event or threading.Event()
         emit = on_event or (lambda _ev: None)
@@ -1303,11 +1327,14 @@ class RemoteHostBackend:
         # Reconnect when not connected OR when a fresh game window was just launched (or handle changed).
         need_connect = (not inst_state.get("connected")) or launched_new_window
         if not need_connect and ctrl.get("type") == "Win32":
-            found_now = self.discover_windows(interface, controller_name=ctrl["name"]).get("windows", [])
-            live_hwnds = {int(w["handle"]) for w in found_now if "handle" in w}
             cur_hwnd = (inst_state.get("controller") or {}).get("handle")
-            if live_hwnds and cur_hwnd is not None and int(cur_hwnd) not in live_hwnds:
-                need_connect = True
+            cached_wins = state.get("cached_win32_windows") or []
+            cached_hwnds = {int(w["handle"]) for w in cached_wins if isinstance(w, dict) and "handle" in w}
+            if cur_hwnd is not None and int(cur_hwnd) not in cached_hwnds:
+                found_now = self.discover_windows(interface, controller_name=ctrl["name"]).get("windows", [])
+                live_hwnds = {int(w["handle"]) for w in found_now if "handle" in w}
+                if live_hwnds and int(cur_hwnd) not in live_hwnds:
+                    need_connect = True
 
         if need_connect:
             ctrl_payload = self._build_controller_payload(interface, ctrl, hwnd_val)
@@ -1325,7 +1352,7 @@ class RemoteHostBackend:
                 inst_now = (st_now.get("instances") or {}).get(instance_id) or {}
                 if inst_now.get("connected") and inst_now.get("resource_loaded"):
                     break
-                time.sleep(0.25)
+                time.sleep(0.05)
 
         tasks_payload: list[dict[str, Any]] = []
         selected_id_map: dict[str, dict[str, Any]] = {}
@@ -1360,22 +1387,54 @@ class RemoteHostBackend:
         }
         emit({"event": "plan_started", "backend": "host", "instance_id": instance_id, "tasks_total": len(tasks_payload)})
         start_resp: dict[str, Any] = {}
-        for attempt in range(8):
+        for attempt in range(25):
             try:
                 start_resp = self._request("POST", f"/api/maa/instances/{encoded_id}/tasks/start", start_body) or {}
                 break
             except CliError as exc:
                 # MaaPetit host's resource/load is asynchronous; retry briefly while post_bundle finishes.
                 if (
-                    attempt < 7
+                    attempt < 24
                     and not stop_flag.is_set()
                     and exc.code == "host_http_error"
                     and "Tasker not properly initialized" in str(exc)
                 ):
-                    time.sleep(0.5)
+                    time.sleep(0.10)
                     continue
                 raise
         task_ids = start_resp.get("taskIds", [])
+
+        if not wait:
+            startup_ms = round((time.monotonic() - started_monotonic) * 1000.0, 1)
+            emit({
+                "event": "plan_submitted",
+                "backend": "host",
+                "instance_id": instance_id,
+                "task_ids": task_ids,
+                "startup_ms": startup_ms,
+            })
+            return {
+                "ok": True,
+                "status": "running",
+                "submitted": True,
+                "summary": f"submitted {len(tasks_payload)} task(s) to host in {startup_ms}ms ({', '.join(item['name'] for item in selected_id_map.values())})",
+                "backend": "host",
+                "host": self.base_url,
+                "instance_id": instance_id,
+                "task_ids": task_ids,
+                "startup_ms": startup_ms,
+                "plan_sha256": plan.get("plan_sha256"),
+                "tasks_total": len(tasks_payload),
+                "results": [
+                    {
+                        "name": item["name"],
+                        "entry": item["entry"],
+                        "selected_task_id": sel_id,
+                        "status": "running",
+                    }
+                    for sel_id, item in selected_id_map.items()
+                ],
+            }
 
         timed_out = False
         cancelled = False

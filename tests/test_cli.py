@@ -753,6 +753,30 @@ class RemoteHostAndDetachedJobTests(unittest.TestCase):
             server_hold.shutdown()
             server_hold.server_close()
 
+    def test_remote_host_nowait_submits_immediately(self) -> None:
+        state_hold = _FakeHostState(hold_running_until_stop=True)
+        server_hold, url_hold = _start_fake_host(state_hold)
+        try:
+            code, res, _ = run_cli([
+                "run", "fishing_coastal",
+                "--host", url_hold,
+                "--controller", "petit_windows",
+                "--instance", "fast-1",
+                "--nowait",
+                "--root", str(ROOT),
+            ])
+            self.assertEqual(code, 0)
+            assert isinstance(res, dict)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res.get("submitted"))
+            self.assertEqual(res["status"], "running")
+            self.assertEqual(res["instance_id"], "fast-1")
+            self.assertTrue(res.get("task_ids"))
+            self.assertEqual(len(state_hold.started_requests), 1)
+        finally:
+            server_hold.shutdown()
+            server_hold.server_close()
+
     def test_local_stats_reads_fishing_and_account_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = Path(tmp)
