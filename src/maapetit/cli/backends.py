@@ -1125,6 +1125,40 @@ class RemoteHostBackend:
             "instances": filtered,
         }
 
+    def resolve_default_instance_id(self, requested: str | None = None) -> str:
+        """Bind to an existing desktop UI instance by default so native elevated F11 stops CLI runs."""
+        if requested and str(requested).strip():
+            return str(requested).strip()
+        try:
+            cfg = self._request("GET", "/api/config", timeout=2.0)
+            if isinstance(cfg, dict):
+                inner = cfg.get("config") if isinstance(cfg.get("config"), dict) else cfg
+                insts = inner.get("instances")
+                if isinstance(insts, list):
+                    valid_ids = [
+                        str(item["id"]).strip()
+                        for item in insts
+                        if isinstance(item, dict) and item.get("id") and str(item["id"]).strip()
+                    ]
+                    if valid_ids:
+                        active_id = str(inner.get("activeInstanceId") or "").strip()
+                        if active_id in valid_ids:
+                            return active_id
+                        # Prefer an instance already initialized in /api/maa/state, else first UI instance.
+                        try:
+                            st = self._request("GET", "/api/maa/state", timeout=1.5) or {}
+                            live = st.get("instances") if isinstance(st, dict) else {}
+                            if isinstance(live, dict):
+                                for vid in valid_ids:
+                                    if vid in live:
+                                        return vid
+                        except Exception:
+                            pass
+                        return valid_ids[0]
+        except Exception:
+            pass
+        return "cli"
+
     def _resolve_active_run_id(self, instance_id: str) -> str | None:
         """Read v0.2.6-beta.7+ `instances[id].active_run.id` so StopRequest matches the live run."""
         try:
@@ -1234,32 +1268,60 @@ class RemoteHostBackend:
         instance_id: str = "cli",
         out_path: Path | None = None,
         include_base64: bool = False,
+        fresh: bool = True,
     ) -> dict[str, Any]:
         encoded = urllib.parse.quote(instance_id, safe="")
         url = f"{self.base_url}/api/maa/instances/{encoded}/screenshot"
         headers: dict[str, str] = {}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        subscribed = False
+        sub_id = f"cli-shot-{int(time.time() * 1000)}"
+        if fresh:
+            # v0.2.6-beta.7+ /screenshot serves the cached frame unless a subscriber ticks screencap.
+            try:
+                self._request(
+                    "POST",
+                    f"/api/maa/instances/{encoded}/screenshot/subscribe",
+                    {"subscriber_id": sub_id, "interval_ms": 200},
+                    timeout=2.0,
+                )
+                subscribed = True
+                time.sleep(0.35)
+            except Exception:
+                subscribed = False
         ctype = ""
         raw = b""
         # v0.2.6-beta.7+ uses POST /screenshot; older hosts use GET /screenshot.
         last_exc: Exception | None = None
-        for method in ("GET", "POST"):
-            req = urllib.request.Request(url, data=(b"" if method == "POST" else None), headers=headers, method=method)
-            try:
-                with self._opener.open(req, timeout=max(15.0, self.request_timeout)) as resp:
-                    ctype = (resp.headers.get("Content-Type") or "").lower()
-                    raw = resp.read()
-                    last_exc = None
-                    break
-            except urllib.error.HTTPError as exc:
-                if exc.code == 405 and method == "GET":
-                    last_exc = exc
-                    continue
-                err_body = exc.read().decode("utf-8", errors="replace")
-                raise CliError(f"host HTTP {exc.code} on {method} screenshot: {err_body}", code="host_http_error") from exc
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                raise CliError(f"cannot reach MaaPetit host {self.base_url}: {exc}", code="host_unreachable") from exc
+        try:
+            for method in ("POST", "GET"):
+                req = urllib.request.Request(url, data=(b"" if method == "POST" else None), headers=headers, method=method)
+                try:
+                    with self._opener.open(req, timeout=max(15.0, self.request_timeout)) as resp:
+                        ctype = (resp.headers.get("Content-Type") or "").lower()
+                        raw = resp.read()
+                        last_exc = None
+                        break
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (404, 405) and method == "POST":
+                        last_exc = exc
+                        continue
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                    raise CliError(f"host HTTP {exc.code} on {method} screenshot: {err_body}", code="host_http_error") from exc
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    raise CliError(f"cannot reach MaaPetit host {self.base_url}: {exc}", code="host_unreachable") from exc
+        finally:
+            if subscribed:
+                try:
+                    self._request(
+                        "POST",
+                        f"/api/maa/instances/{encoded}/screenshot/unsubscribe",
+                        {"subscriber_id": sub_id},
+                        timeout=2.0,
+                    )
+                except Exception:
+                    pass
         if last_exc is not None:
             raise CliError(f"host screenshot failed: {last_exc}", code="host_http_error") from last_exc
 
@@ -1670,7 +1732,7 @@ class RemoteHostBackend:
         interface: dict[str, Any],
         plan: dict[str, Any],
         *,
-        instance_id: str = "cli",
+        instance_id: str | None = None,
         window_selector: str | int | None = None,
         timeout: float | None = None,
         stop_event: threading.Event | None = None,
@@ -1685,11 +1747,15 @@ class RemoteHostBackend:
         deadline = (started_monotonic + timeout) if timeout and timeout > 0 else None
 
         ctrl = _controller_def(interface, plan.get("controller"))
-        encoded_id = urllib.parse.quote(instance_id, safe="")
         hwnd_val = _parse_window_selector(window_selector)
 
         # Auto-launch local MaaPetit desktop host if offline so callers don't fall back to un-elevated local mode.
         self.ensure_host_running(root, stop_flag=stop_flag, emit=emit)
+
+        # Bind to an existing desktop UI instance by default so elevated F11 & UI Stop control CLI tasks directly.
+        resolved_instance_id = self.resolve_default_instance_id(instance_id)
+        instance_id = resolved_instance_id
+        encoded_id = urllib.parse.quote(instance_id, safe="")
 
         plan_tasks = list(plan.get("tasks") or [])
         self._ensure_fork_customizations_synced(root, plan_tasks, emit)

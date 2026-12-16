@@ -385,7 +385,9 @@ def _cmd_windows(flags: dict[str, Any]) -> dict[str, Any]:
     host = _effective_host(flags)
     ctrl_name = flags.get("controller")
     if host:
-        info = RemoteHostBackend(host).discover_windows(interface, controller_name=ctrl_name)
+        info = RemoteHostBackend(host, root=root, token=_effective_host_token(flags)).discover_windows(
+            interface, controller_name=ctrl_name
+        )
     else:
         info = LocalMaafwBackend(root).discover_windows(interface, controller_name=ctrl_name)
     return {"ok": True, **info}
@@ -463,7 +465,8 @@ def _cmd_run(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
     timeout = _as_float(flags.get("timeout"), "timeout")
     host = _effective_host(flags)
     webhook = _effective_webhook(flags)
-    instance_id = flags.get("instance") or "cli"
+    explicit_instance = flags.get("instance")
+    instance_id = explicit_instance or "cli"
     window = flags.get("window")
 
     nowait = bool(flags.get("nowait"))
@@ -505,7 +508,7 @@ def _cmd_run(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
                 root,
                 interface,
                 plan,
-                instance_id=instance_id,
+                instance_id=explicit_instance,
                 window_selector=window,
                 timeout=timeout,
                 stop_event=stop_event,
@@ -563,7 +566,7 @@ def _cmd_screenshot(flags: dict[str, Any]) -> dict[str, Any]:
         rb = RemoteHostBackend(host, root=root_opt, token=_effective_host_token(flags))
         rb.ensure_host_running(root_opt)
         return rb.capture_screenshot(
-            instance_id=flags.get("instance") or "cli",
+            instance_id=rb.resolve_default_instance_id(flags.get("instance")),
             out_path=out_path,
             include_base64=include_b64,
         )

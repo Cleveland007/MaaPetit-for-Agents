@@ -974,6 +974,17 @@ class RemoteHostAndDetachedJobTests(unittest.TestCase):
             stop_res = backend.stop("stuck-2", verify_wait_s=0.25, escalate_disconnect=True)
             self.assertTrue(stop_res.get("escalated_disconnect"))
             self.assertIn("stuck-2", state.disconnect_calls)
+
+            # 4. Default host instance auto-binds to desktop UI instance from /api/config so native F11 stops CLI runs
+            state.ignore_stop = False
+            state.config = {
+                "revision": 9,
+                "config": {"instances": [{"id": "ui-inst-1", "name": "海岸巡逻自动钓鱼"}]},
+            }
+            r4_code, r4_res, _ = run_cli(["run", "fishing_coastal", "--host", url, "--nowait", "--root", str(ROOT)])
+            self.assertEqual(r4_code, 0)
+            assert isinstance(r4_res, dict)
+            self.assertEqual(r4_res["instance_id"], "ui-inst-1")
         finally:
             server.shutdown()
             server.server_close()
