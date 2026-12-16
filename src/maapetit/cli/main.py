@@ -62,6 +62,7 @@ _BOOL_FLAGS = {
     "no-replace",
     "focus-return",
     "focus-pause",
+    "auto-start-game",
     "all-instances",
     "keep-auto-update",
     "stop-on-error",
@@ -510,6 +511,7 @@ def _cmd_run(args: list[str], flags: dict[str, Any]) -> dict[str, Any]:
                 stop_event=stop_event,
                 wait=not nowait,
                 replace_running=not bool(flags.get("no-replace")),
+                auto_start_game=bool(flags.get("auto-start-game")),
             )
         else:
             result = LocalMaafwBackend(root).run_plan(

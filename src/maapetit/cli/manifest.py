@@ -85,6 +85,7 @@ COMMAND_SPECS: list[dict[str, Any]] = [
             _fl("no-replace", None, "Do not auto-stop an already running/paused task on the target --host instance"),
             _fl("focus-return", None, "Shortcut for --global-opt FocusLostBehavior=Return (auto-refocus game window)"),
             _fl("focus-pause", None, "Shortcut for --global-opt FocusLostBehavior=Pause (pause whenever game loses focus)"),
+            _fl("auto-start-game", None, "Automatically launch the game via host prepare.startGame if no game window is running"),
             _fl("webhook", "url", "POST JSON completion summary to this HTTP URL when the run/job ends (ideal for QQ bots)"),
             _fl("stop-on-error", None, "Abort remaining queued tasks if any task fails"),
             _fl("all", None, "Allow running developer-only tasks"),

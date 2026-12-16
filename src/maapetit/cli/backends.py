@@ -1033,11 +1033,15 @@ class RemoteHostBackend:
         try:
             cfg = self._request("GET", "/api/config", timeout=3.0)
             if isinstance(cfg, dict):
-                s = cfg.get("settings") or {}
-                health["minimize_to_tray"] = bool(s.get("minimizeToTray"))
-                health["web_server_enabled"] = bool(s.get("webServerEnabled"))
-                mc = s.get("mirrorChyan") if isinstance(s.get("mirrorChyan"), dict) else {}
-                health["auto_update"] = bool(mc.get("autoUpdate"))
+                inner_cfg = cfg.get("config") if isinstance(cfg.get("config"), dict) else cfg
+                s = inner_cfg.get("settings") if isinstance(inner_cfg.get("settings"), dict) else {}
+                if "minimizeToTray" in s:
+                    health["minimize_to_tray"] = bool(s.get("minimizeToTray"))
+                if "webServerEnabled" in s:
+                    health["web_server_enabled"] = bool(s.get("webServerEnabled"))
+                mc = s.get("mirrorChyan")
+                if isinstance(mc, dict) and "autoUpdate" in mc:
+                    health["auto_update"] = bool(mc.get("autoUpdate"))
         except Exception:
             pass
         try:
@@ -1061,7 +1065,21 @@ class RemoteHostBackend:
     def enable_always_on(self) -> dict[str, Any]:
         """Enable minimizeToTray + webServerEnabled and disable mirrorChyan.autoUpdate via live host API."""
         cfg = self._request("GET", "/api/config", timeout=5.0)
-        if not isinstance(cfg, dict) or not isinstance(cfg.get("settings"), dict):
+        if not isinstance(cfg, dict):
+            raise CliError("宿主 /api/config 返回格式异常，无法更新配置", code="host_config_error")
+        if "revision" in cfg and isinstance(cfg.get("config"), dict):
+            # v0.2.6-beta.7+ projects only browser-safe fields to /api/config; desktop-only
+            # toggles (minimizeToTray, webServerEnabled, mirrorChyan.autoUpdate) stay local.
+            return {
+                "ok": True,
+                "host": self.base_url,
+                "desktop_only": True,
+                "note": (
+                    "当前宿主为 v0.2.6-beta.7+，/api/config 出于安全投影不再开放修改桌面本地设置。"
+                    "请在 MaaPetit 桌面窗口 → 设置中一次性确认：「关闭时最小化到托盘 = 开」「开机自启动 = 开」「自动更新 = 关」。"
+                ),
+            }
+        if not isinstance(cfg.get("settings"), dict):
             raise CliError("宿主 /api/config 返回格式异常，无法更新配置", code="host_config_error")
         settings = cfg["settings"]
         settings["minimizeToTray"] = True
@@ -1119,7 +1137,14 @@ class RemoteHostBackend:
             pass
         return None
 
-    def stop(self, instance_id: str = "cli", *, run_id: str | None = None) -> dict[str, Any]:
+    def stop(
+        self,
+        instance_id: str = "cli",
+        *,
+        run_id: str | None = None,
+        verify_wait_s: float = 1.5,
+        escalate_disconnect: bool = True,
+    ) -> dict[str, Any]:
         encoded = urllib.parse.quote(instance_id, safe="")
         resolved_run_id = run_id or self._resolve_active_run_id(instance_id)
         try:
@@ -1129,9 +1154,8 @@ class RemoteHostBackend:
                     f"/api/maa/instances/{encoded}/tasks/stop",
                     {"run_id": resolved_run_id, "reason": "user"},
                 )
-                return resp if isinstance(resp, dict) else {"ok": True, "outcome": resp, "run_id": resolved_run_id}
-            resp = self._request("POST", f"/api/maa/instances/{encoded}/tasks/stop")
-            return resp if isinstance(resp, dict) else {"ok": True, "outcome": resp}
+            else:
+                resp = self._request("POST", f"/api/maa/instances/{encoded}/tasks/stop")
         except CliError as exc:
             # v0.2.6-beta.7+ StopRequest requires JSON body `{run_id, reason}`.
             if exc.code == "host_http_error" and any(code in str(exc) for code in ("HTTP 400", "HTTP 415", "HTTP 422")):
@@ -1140,8 +1164,39 @@ class RemoteHostBackend:
                     f"/api/maa/instances/{encoded}/tasks/stop",
                     {"run_id": resolved_run_id or "", "reason": "user"},
                 )
-                return resp if isinstance(resp, dict) else {"ok": True, "outcome": resp}
-            raise
+            else:
+                raise
+
+        out: dict[str, Any] = (
+            dict(resp)
+            if isinstance(resp, dict)
+            else {"ok": True, "outcome": resp}
+        )
+        if resolved_run_id:
+            out.setdefault("run_id", resolved_run_id)
+
+        # Verify the instance actually exited running state; escalate to /disconnect if stuck.
+        if escalate_disconnect and verify_wait_s > 0:
+            deadline = time.monotonic() + float(verify_wait_s)
+            still_running = False
+            while time.monotonic() < deadline:
+                try:
+                    st = self._request("GET", "/api/maa/state", timeout=2.0) or {}
+                    inst = (st.get("instances") or {}).get(instance_id) or {}
+                    still_running = bool(inst.get("is_running"))
+                    if not still_running:
+                        break
+                except Exception:
+                    still_running = False
+                    break
+                time.sleep(0.08)
+            if still_running:
+                try:
+                    self._request("POST", f"/api/maa/instances/{encoded}/disconnect", timeout=3.0)
+                    out["escalated_disconnect"] = True
+                except Exception as disc_exc:
+                    out["escalated_disconnect_error"] = str(disc_exc)
+        return out
 
     def stop_all_instances(self) -> dict[str, Any]:
         """Stop every instance currently reported as running on the host."""
@@ -1577,6 +1632,38 @@ class RemoteHostBackend:
             code="window_not_found",
         )
 
+    def _ensure_fork_customizations_synced(self, root: Path, plan_tasks: list[dict[str, Any]], emit: EventCallback) -> None:
+        """Auto-sync fork custom actions if an upstream MaaPetit-App update overwrote them."""
+        if not self._is_local_loopback():
+            return
+        needs_portable = any(
+            str(t.get("name") or "") in ("portable_appliance_deploy", "portable_appliance_stow")
+            for t in plan_tasks
+        )
+        if not needs_portable:
+            return
+        app_exe = self._resolve_host_app_executable(root)
+        if app_exe is None:
+            return
+        app_dir = app_exe.parent
+        marker = app_dir / "python" / "Lib" / "site-packages" / "maapetit" / "agent" / "action" / "portable_appliance.py"
+        if marker.is_file():
+            return
+        sync_script = root / "scripts" / "sync_to_app.py"
+        if not sync_script.is_file():
+            return
+        try:
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("maapetit_auto_sync", sync_script)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                res = mod.sync_to_app(root, app_dir, pin_local=True)
+                emit({"event": "host_auto_synced", "app_dir": str(app_dir), "copied_count": res.get("copied_count", 0)})
+        except Exception as exc:
+            emit({"event": "host_auto_sync_warning", "error": str(exc)})
+
     def run_plan(
         self,
         root: Path,
@@ -1590,6 +1677,7 @@ class RemoteHostBackend:
         on_event: EventCallback | None = None,
         wait: bool = True,
         replace_running: bool = True,
+        auto_start_game: bool = False,
     ) -> dict[str, Any]:
         stop_flag = stop_event or threading.Event()
         emit = on_event or (lambda _ev: None)
@@ -1604,6 +1692,7 @@ class RemoteHostBackend:
         self.ensure_host_running(root, stop_flag=stop_flag, emit=emit)
 
         plan_tasks = list(plan.get("tasks") or [])
+        self._ensure_fork_customizations_synced(root, plan_tasks, emit)
 
         # If the plan only asks to close the game and no game window is currently running, succeed cleanly.
         if (
@@ -1637,10 +1726,12 @@ class RemoteHostBackend:
                 ],
             }
 
-        # Launch game process on demand when start_game pretask is present.
+        # Launch game process on demand when start_game pretask is present OR --auto-start-game is enabled.
         launched_new_window = False
+        has_start_game = False
         for item in plan_tasks:
             if item.get("is_pretask") and item.get("entry") == "MaaPetit_StartGame":
+                has_start_game = True
                 launched_new_window = self._ensure_game_window_for_start_game(
                     root,
                     interface,
@@ -1652,6 +1743,17 @@ class RemoteHostBackend:
                     emit=emit,
                 )
                 break
+        if auto_start_game and not has_start_game and ctrl.get("type") == "Win32":
+            launched_new_window = self._ensure_game_window_for_start_game(
+                root,
+                interface,
+                ctrl,
+                {"options": {}},
+                instance_id=instance_id,
+                deadline=deadline,
+                stop_flag=stop_flag,
+                emit=emit,
+            )
 
         state = self._request("GET", "/api/maa/state") or {}
         inst_state = (state.get("instances") or {}).get(instance_id) or {}

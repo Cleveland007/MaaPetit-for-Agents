@@ -39,6 +39,8 @@ class _FakeHostState:
         self.started_requests: list[dict] = []
         self.stop_calls: list[str] = []
         self.stop_bodies: list[dict | None] = []
+        self.disconnect_calls: list[str] = []
+        self.ignore_stop = False
         self.instances: dict[str, dict] = {}
         self.state_polls = 0
         self.windows = [
@@ -211,11 +213,18 @@ def _start_fake_host(state: _FakeHostState) -> tuple[ThreadingHTTPServer, str]:
                     if tail == "tasks/stop":
                         state.stop_calls.append(inst_id)
                         state.stop_bodies.append(body)
+                        if not state.ignore_stop:
+                            inst["is_running"] = False
+                            rs = inst["task_run_state"]
+                            rs["overall_status"] = "Failed"
+                            for sel_id in list(rs["statuses"].keys()):
+                                rs["statuses"][sel_id] = "cancelled"
+                        self._send(200, {"ok": True})
+                        return
+                    if tail == "disconnect":
+                        state.disconnect_calls.append(inst_id)
+                        inst["connected"] = False
                         inst["is_running"] = False
-                        rs = inst["task_run_state"]
-                        rs["overall_status"] = "Failed"
-                        for sel_id in list(rs["statuses"].keys()):
-                            rs["statuses"][sel_id] = "cancelled"
                         self._send(200, {"ok": True})
                         return
             self._send(404, {"error": f"not found: {self.path}"})
@@ -427,9 +436,28 @@ class CompilerAndCheckTests(unittest.TestCase):
     def test_instance_loads_saved_mxu_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = Path(tmp)
-            # Symlink interface & definitions from real repo so config/ is isolated
+            # Link or copy interface & definitions from real repo so config/ is isolated
+            import shutil
+            import subprocess
+
             for name in ("interface.json", "options", "tasks", "resource"):
-                (fake_root / name).symlink_to(ROOT / name)
+                src = ROOT / name
+                dst = fake_root / name
+                try:
+                    dst.symlink_to(src)
+                except OSError:
+                    if src.is_dir():
+                        if os.name == "nt":
+                            subprocess.run(
+                                ["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+                                check=True,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                        else:
+                            shutil.copytree(src, dst)
+                    else:
+                        shutil.copy2(src, dst)
             cfg_dir = fake_root / "config"
             cfg_dir.mkdir()
             (cfg_dir / "mxu-MaaPetit.json").write_text(
@@ -891,6 +919,61 @@ class RemoteHostAndDetachedJobTests(unittest.TestCase):
                 self.assertTrue(p_res["ok"])
                 saved_tok = json.loads((Path(tmp_root) / "config" / "cli-host-token.json").read_text(encoding="utf-8"))
                 self.assertEqual(saved_tok[url], "tok-secret-abc")
+
+            # 9. v0.2.6-beta.7 projected /api/config envelope returns desktop_only guidance gracefully
+            state.config = {"revision": 7, "config": {"settings": {"screenshotFrameRate": 30}}, "lockedSecrets": []}
+            ao_code, ao_res, _ = run_cli(["host", "always-on", "--host", url, "--root", str(ROOT)])
+            self.assertEqual(ao_code, 0)
+            assert isinstance(ao_res, dict)
+            self.assertTrue(ao_res.get("desktop_only"))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_verified_stop_escalates_disconnect_and_emergency_stop_script(self) -> None:
+        # --auto-start-game flag compiles cleanly in --check mode
+        chk_code, chk_res, _ = run_cli(["run", "fishing_coastal", "--auto-start-game", "--check", "--root", str(ROOT)])
+        self.assertEqual(chk_code, 0)
+        assert isinstance(chk_res, dict)
+        self.assertTrue(chk_res["ok"])
+
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("stop_now_mod", ROOT / "scripts" / "stop_now.py")
+        assert spec is not None and spec.loader is not None
+        stop_now_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stop_now_mod)
+
+        state = _FakeHostState(hold_running_until_stop=True)
+        server, url = _start_fake_host(state)
+        try:
+            # 1. Normal fast stop via stop_now.py clears running instance without needing disconnect
+            r_code, _, _ = run_cli(["run", "fishing_coastal", "--host", url, "--instance", "cli", "--nowait", "--root", str(ROOT)])
+            self.assertEqual(r_code, 0)
+            res_normal = stop_now_mod.emergency_stop(url, root=ROOT)
+            self.assertTrue(res_normal["ok"])
+            self.assertIn("cli", res_normal["stopped"])
+            self.assertEqual(res_normal["escalated_disconnect"], [])
+            self.assertEqual(state.disconnect_calls, [])
+
+            # 2. When host ignores tasks/stop (stuck task), both stop_now.py and RemoteHostBackend.stop escalate to /disconnect
+            state.ignore_stop = True
+            r2_code, _, _ = run_cli(["run", "fishing_coastal", "--host", url, "--instance", "stuck-1", "--nowait", "--root", str(ROOT)])
+            self.assertEqual(r2_code, 0)
+            res_esc = stop_now_mod.emergency_stop(url, root=ROOT)
+            self.assertTrue(res_esc["ok"])
+            self.assertIn("stuck-1", res_esc["escalated_disconnect"])
+            self.assertIn("stuck-1", state.disconnect_calls)
+
+            # 3. RemoteHostBackend.stop() also escalates to /disconnect when verify_wait_s expires
+            r3_code, _, _ = run_cli(["run", "fishing_coastal", "--host", url, "--instance", "stuck-2", "--nowait", "--root", str(ROOT)])
+            self.assertEqual(r3_code, 0)
+            from maapetit.cli.backends import RemoteHostBackend
+
+            backend = RemoteHostBackend(url, root=ROOT)
+            stop_res = backend.stop("stuck-2", verify_wait_s=0.25, escalate_disconnect=True)
+            self.assertTrue(stop_res.get("escalated_disconnect"))
+            self.assertIn("stuck-2", state.disconnect_calls)
         finally:
             server.shutdown()
             server.server_close()
