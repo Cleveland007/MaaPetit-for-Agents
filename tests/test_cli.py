@@ -38,6 +38,7 @@ class _FakeHostState:
         self.loaded_resources: list[list[str]] = []
         self.started_requests: list[dict] = []
         self.stop_calls: list[str] = []
+        self.stop_bodies: list[dict | None] = []
         self.instances: dict[str, dict] = {}
         self.state_polls = 0
         self.windows = [
@@ -196,6 +197,7 @@ def _start_fake_host(state: _FakeHostState) -> tuple[ThreadingHTTPServer, str]:
                     if tail == "tasks/start":
                         state.started_requests.append(body)
                         inst["is_running"] = True
+                        inst["active_run"] = {"id": f"run-{inst_id}-{len(state.started_requests)}", "trigger": "manual"}
                         inst["_polls"] = 0
                         rs = inst["task_run_state"]
                         rs["overall_status"] = "Running"
@@ -208,6 +210,7 @@ def _start_fake_host(state: _FakeHostState) -> tuple[ThreadingHTTPServer, str]:
                         return
                     if tail == "tasks/stop":
                         state.stop_calls.append(inst_id)
+                        state.stop_bodies.append(body)
                         inst["is_running"] = False
                         rs = inst["task_run_state"]
                         rs["overall_status"] = "Failed"
@@ -863,11 +866,14 @@ class RemoteHostAndDetachedJobTests(unittest.TestCase):
             self.assertEqual(r2_code, 0)
             self.assertIn("cli", state.stop_calls)
 
-            # 6. stop --all-instances stops all running instances
+            # 6. stop --all-instances stops all running instances and forwards active_run.id (beta.7+)
             st_code, st_res, _ = run_cli(["stop", "--host", url, "--all-instances", "--root", str(ROOT)])
             self.assertEqual(st_code, 0)
             assert isinstance(st_res, dict)
             self.assertIn("cli", st_res["host_stopped"]["stopped_instances"])
+            self.assertTrue(
+                any(isinstance(b, dict) and str(b.get("run_id", "")).startswith("run-cli-") for b in state.stop_bodies)
+            )
 
             # 7. Un-elevated host with no matching game window yields actionable host_not_elevated error
             state.elevated = False

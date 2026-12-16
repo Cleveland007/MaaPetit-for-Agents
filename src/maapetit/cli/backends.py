@@ -1107,24 +1107,40 @@ class RemoteHostBackend:
             "instances": filtered,
         }
 
+    def _resolve_active_run_id(self, instance_id: str) -> str | None:
+        """Read v0.2.6-beta.7+ `instances[id].active_run.id` so StopRequest matches the live run."""
+        try:
+            st = self._request("GET", "/api/maa/state", timeout=3.0) or {}
+            inst = (st.get("instances") or {}).get(instance_id) or {}
+            active_run = inst.get("active_run")
+            if isinstance(active_run, dict) and active_run.get("id"):
+                return str(active_run["id"]).strip()
+        except Exception:
+            pass
+        return None
+
     def stop(self, instance_id: str = "cli", *, run_id: str | None = None) -> dict[str, Any]:
         encoded = urllib.parse.quote(instance_id, safe="")
+        resolved_run_id = run_id or self._resolve_active_run_id(instance_id)
         try:
-            if run_id:
-                return self._request(
+            if resolved_run_id:
+                resp = self._request(
                     "POST",
                     f"/api/maa/instances/{encoded}/tasks/stop",
-                    {"run_id": run_id, "reason": "user"},
-                ) or {"ok": True}
-            return self._request("POST", f"/api/maa/instances/{encoded}/tasks/stop") or {"ok": True}
+                    {"run_id": resolved_run_id, "reason": "user"},
+                )
+                return resp if isinstance(resp, dict) else {"ok": True, "outcome": resp, "run_id": resolved_run_id}
+            resp = self._request("POST", f"/api/maa/instances/{encoded}/tasks/stop")
+            return resp if isinstance(resp, dict) else {"ok": True, "outcome": resp}
         except CliError as exc:
             # v0.2.6-beta.7+ StopRequest requires JSON body `{run_id, reason}`.
             if exc.code == "host_http_error" and any(code in str(exc) for code in ("HTTP 400", "HTTP 415", "HTTP 422")):
-                return self._request(
+                resp = self._request(
                     "POST",
                     f"/api/maa/instances/{encoded}/tasks/stop",
-                    {"run_id": run_id or "", "reason": "user"},
-                ) or {"ok": True}
+                    {"run_id": resolved_run_id or "", "reason": "user"},
+                )
+                return resp if isinstance(resp, dict) else {"ok": True, "outcome": resp}
             raise
 
     def stop_all_instances(self) -> dict[str, Any]:
