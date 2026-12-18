@@ -1903,12 +1903,40 @@ class RemoteHostBackend:
             "controller_info": {"name": ctrl["name"], "type": ctrl.get("type")},
         }
         emit({"event": "plan_started", "backend": "host", "instance_id": instance_id, "tasks_total": len(tasks_payload)})
+
+        def _yield_other_running_instances() -> bool:
+            """Stop other running instances (e.g. resident maapetit-exploration) right before tasks/start."""
+            if not replace_running:
+                return False
+            try:
+                st_cur = self._request("GET", "/api/maa/state", timeout=2.0) or {}
+                insts_cur = st_cur.get("instances") if isinstance(st_cur, dict) else {}
+                others = [
+                    iid for iid, info in (insts_cur or {}).items()
+                    if iid != instance_id and isinstance(info, dict) and info.get("is_running")
+                ]
+                for oid in others:
+                    emit({"event": "yielding_other_instance", "instance_id": oid})
+                    try:
+                        self.stop(oid, verify_wait_s=1.2, escalate_disconnect=True)
+                    except Exception:
+                        pass
+                return bool(others)
+            except Exception:
+                return False
+
+        _yield_other_running_instances()
         start_resp: dict[str, Any] = {}
         for attempt in range(25):
             try:
                 start_resp = self._request("POST", f"/api/maa/instances/{encoded_id}/tasks/start", start_body) or {}
                 break
             except CliError as exc:
+                err_msg = str(exc)
+                if attempt < 24 and not stop_flag.is_set() and "已有任务正在启动或运行" in err_msg and replace_running:
+                    _yield_other_running_instances()
+                    time.sleep(0.15)
+                    continue
                 # MaaPetit host's resource/load is asynchronous; retry briefly while post_bundle finishes.
                 if (
                     attempt < 24
