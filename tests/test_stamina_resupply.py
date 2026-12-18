@@ -8,7 +8,11 @@ import unittest
 import numpy as np
 
 from maapetit.agent.action.shop_bulk_buy import (
+    ShopBulkBuyVision,
     _classify_shop_dialogue_choice,
+    _ensure_grocery_tab_active,
+    _is_indoors_hud,
+    _npc_interact_prompt_visible,
     _open_shop_via_npc_dialogue,
 )
 from maapetit.agent.action.stamina_resupply import (
@@ -109,6 +113,29 @@ class GlennShopDialogueTests(unittest.TestCase):
         self.assertEqual(events[1], ("key", "skip"))
         self.assertEqual(events[2], ("click", (850, 260, 180, 40)))
         self.assertEqual(events[3], ("click", (850, 320, 180, 40)))
+
+    def test_main_hud_planet_build_button_is_not_misclassified_as_wrong_shop_tab(self) -> None:
+        dummy_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        class FakeHudRuntime:
+            def find_text(self, keywords, **_kw):
+                for kw in keywords:
+                    if str(kw) in ("活动中心", "络米足迹", "背包", "星球建设"):
+                        return SimpleNamespace(text=str(kw), box=(900, 30, 60, 30))
+                return None
+
+        class FakeVision:
+            @staticmethod
+            def find_item_card(_frame, _key):
+                return None
+
+        ok, _, reason = _ensure_grocery_tab_active(
+            FakeHudRuntime(),  # type: ignore[arg-type]
+            FakeVision(),  # type: ignore[arg-type]
+            dummy_frame,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "shop_not_found")
 
 
 class StaminaResupplyChainTests(unittest.TestCase):
@@ -233,6 +260,109 @@ class StaminaResupplyChainTests(unittest.TestCase):
         self.assertTrue(p3["auto_resupply_food"])
         self.assertEqual(p3["resupply_recipe"], "肉饼蒸蛋")
         self.assertEqual(p3["resupply_shop_loops"], 10)
+
+    def test_is_tab_underlined_ignores_item_card_top_border_below_tab_bar(self) -> None:
+        frame = np.full((720, 1280, 3), (60, 75, 70), dtype=np.uint8)
+        # Active tab "备忘所需" has bright cream pill at dy=8..14 below its box (630, 86, 82, 24).
+        frame[118:125, 610:732] = (210, 244, 250)
+        # Inactive tab "杂货小物" at (797, 86, 80, 24) has NO pill at dy=0..22, only bright cream item card top at dy=32..36.
+        frame[142:170, 760:910] = (224, 240, 244)
+        self.assertTrue(ShopBulkBuyVision.is_tab_underlined(frame, (630, 86, 82, 24)))
+        self.assertFalse(ShopBulkBuyVision.is_tab_underlined(frame, (797, 86, 80, 24)))
+
+    def test_indoors_hud_detection_and_door_prompt_rejection(self) -> None:
+        blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        class IndoorRuntime:
+            def capture(self):
+                return blank
+
+            def find_text(self, target, **_kw):
+                targets = (target,) if isinstance(target, str) else tuple(target)
+                if any(t in ("活动中心", "背包") for t in targets):
+                    return SimpleNamespace(text="活动中心", box=(960, 40, 60, 24))
+                if any(t in ("格连",) for t in targets):
+                    return SimpleNamespace(text="进入格连商店", box=(860, 380, 120, 30))
+                return None
+
+        rt_in = IndoorRuntime()
+        self.assertTrue(_is_indoors_hud(rt_in, blank))  # type: ignore[arg-type]
+        self.assertFalse(_npc_interact_prompt_visible(rt_in, blank, ("格连",)))  # type: ignore[arg-type]
+
+        class OutdoorRuntime:
+            def capture(self):
+                return blank
+
+            def find_text(self, target, **_kw):
+                targets = (target,) if isinstance(target, str) else tuple(target)
+                if any(t in ("活动中心", "背包", "星球建设", "络米足迹") for t in targets):
+                    return SimpleNamespace(text=targets[0], box=(960, 40, 60, 24))
+                if any(t in ("格连",) for t in targets):
+                    return SimpleNamespace(text="格连", box=(860, 380, 60, 30))
+                return None
+
+        rt_out = OutdoorRuntime()
+        self.assertFalse(_is_indoors_hud(rt_out, blank))  # type: ignore[arg-type]
+        self.assertTrue(_npc_interact_prompt_visible(rt_out, blank, ("格连",)))  # type: ignore[arg-type]
+
+    def test_resupply_exits_indoors_before_deploying_portable_stove(self) -> None:
+        events: list[tuple[str, object]] = []
+        blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        class IndoorAfterShopRuntime:
+            stopped = False
+
+            def log(self, _msg: str, **_kw):
+                pass
+
+            def capture(self):
+                return blank
+
+            def find_text(self, target, **_kw):
+                targets = (target,) if isinstance(target, str) else tuple(target)
+                if any(t in ("活动中心", "背包") for t in targets):
+                    return SimpleNamespace(text="背包", box=(1200, 40, 40, 24))
+                return None
+
+            def press_key(self, key, **_kw):
+                events.append(("press_key", key))
+                return True
+
+        res = run_stamina_resupply_chain(
+            IndoorAfterShopRuntime(),  # type: ignore[arg-type]
+            return_to_coast=True,
+            shop_runner=lambda _rt, _p: (
+                events.append(("shop", None))
+                or SimpleNamespace(succeeded=True, total_deals=20, counts={"meat": 10, "egg": 10}, stop_reason="")
+            ),
+            deploy_runner=lambda _rt, **_kw: (
+                events.append(("deploy", None))
+                or SimpleNamespace(succeeded=True, placed_from_backpack=True, appliance_matched="烹饪台", stop_reason="")
+            ),
+            cook_runner=lambda _rt, _v, **_kw: (
+                events.append(("cook", None))
+                or SimpleNamespace(succeeded=True, rounds=20, stop_reason="max_rounds")
+            ),
+            stow_runner=lambda _rt, **_kw: (
+                events.append(("stow", None))
+                or SimpleNamespace(succeeded=True, stowed=True)
+            ),
+            recover_runner=lambda _rt, **kw: (events.append(("recover", kw.get("for_fishing"))) or True),
+            cooking_vision=object(),
+        )
+        self.assertTrue(res.succeeded)
+        self.assertEqual(
+            events,
+            [
+                ("shop", None),
+                ("recover", False),
+                ("deploy", None),
+                ("cook", None),
+                ("stow", None),
+                ("press_key", ord("Z")),
+                ("recover", True),
+            ],
+        )
 
 
 if __name__ == "__main__":

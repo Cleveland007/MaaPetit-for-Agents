@@ -90,6 +90,7 @@ SAFE_DISMISS_XY = (640, 675)
 TOP_TAB_BAR_ROI = (80, 0, 1120, 145)
 DEFAULT_SHOP_NPC = "格连"
 NPC_INTERACT_PROMPT_ROI = (780, 290, 460, 260)
+_DOOR_INTERACT_KEYWORDS: tuple[str, ...] = ("商店", "百货", "进入", "离开", "出门", "大门", "房门", "正在寻找")
 SHOP_NAV_TIMEOUT_SEC = 90.0
 SHOP_DIALOGUE_TIMEOUT_SEC = 35.0
 SHOP_DIALOGUE_KEYWORDS: tuple[str, ...] = (
@@ -450,7 +451,9 @@ class ShopBulkBuyVision:
         ux0 = max(0, bx - 20)
         ux1 = min(fw_img, bx + bw + 20)
         uy0 = min(fh, max(0, by + bh))
-        uy1 = min(fh, by + bh + 36)
+        # Stay strictly inside the tab-bar underline gap (dy <= 22px) so the cream top
+        # border of the item cards below (dy >= 30px) never causes false positives on inactive tabs.
+        uy1 = min(fh, by + bh + 22)
         if ux1 - ux0 < 20 or uy1 - uy0 < 6:
             return False
         band = frame[uy0:uy1, ux0:ux1, :3].astype(np.int16)
@@ -992,6 +995,11 @@ def _ensure_grocery_tab_active(
                 return (True, frame, "")
         return (False, frame, "wrong_shop_tab")
 
+    # On the 3D overworld HUD, `[K] 星球建设` sits inside TOP_TAB_BAR_ROI alongside `[F2] 活动中心` / `[L] 络米足迹` / `[E] 背包`.
+    # Recognize the overworld HUD first so it is reported as `shop_not_found` (allowing auto-nav) rather than `wrong_shop_tab`.
+    if runtime.find_text(("活动中心", "络米足迹", "背包"), roi=TOP_TAB_BAR_ROI, frame=frame) is not None:
+        return (False, frame, "shop_not_found")
+
     if runtime.find_text(NON_GROCERY_SHOP_TAB_KEYWORDS, roi=TOP_TAB_BAR_ROI, frame=frame, ignore_case=True) is not None:
         return (False, frame, "wrong_shop_tab")
 
@@ -1034,10 +1042,60 @@ def _classify_shop_dialogue_choice(text: str) -> str:
     return "other"
 
 
+def _is_indoors_hud(runtime: Runtime, frame: Frame | None = None) -> bool:
+    """True when on 3D indoor HUD (top-right shows 活动中心/背包, without outdoor 星球建设/络米足迹)."""
+    if runtime is None or not callable(getattr(runtime, "find_text", None)):
+        return False
+    img = runtime.capture() if frame is None else frame
+    if img is None:
+        return False
+    has_common = runtime.find_text(("活动中心", "背包"), roi=TOP_TAB_BAR_ROI, frame=img) is not None
+    if not has_common:
+        return False
+    has_outdoor = runtime.find_text(("星球建设", "络米足迹"), roi=TOP_TAB_BAR_ROI, frame=img) is not None
+    return not has_outdoor
+
+
+def _has_real_interact_f_badge(frame: Frame) -> bool:
+    """Verify the `[F]` interact badge on real non-blank game frames (skipped for blank unit-test frames)."""
+    if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[0] < 720 or frame.shape[1] < 1280:
+        return True
+    if int(np.max(frame)) <= 0:
+        return True
+    from maapetit.agent.navigation.beacon_nav import INTERACT_F_ROI, INTERACT_F_THRESHOLD, _load_bgr, _match_template
+
+    f_tpl = _load_bgr("exploration/interact_f.png")
+    if f_tpl is None:
+        return True
+    return _match_template(frame, f_tpl, INTERACT_F_ROI, threshold=INTERACT_F_THRESHOLD) is not None
+
+
 def _npc_interact_prompt_visible(runtime: Runtime, frame: Frame, candidates: tuple[str, ...]) -> bool:
     if not callable(getattr(runtime, "find_text", None)):
         return False
-    return runtime.find_text(candidates, roi=NPC_INTERACT_PROMPT_ROI, frame=frame) is not None
+    hit = runtime.find_text(candidates, roi=NPC_INTERACT_PROMPT_ROI, frame=frame)
+    if hit is None:
+        return False
+    text = str(getattr(hit, "text", "") or "")
+    if any(kw in text for kw in _DOOR_INTERACT_KEYWORDS):
+        return False
+    return _has_real_interact_f_badge(frame)
+
+
+def _tracking_beacon_still_active(runtime: Runtime, frame: Frame, npc_name: str) -> bool:
+    """True when map tracking for `npc_name` is still active on HUD (e.g. just walked through shop door)."""
+    if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[0] < 720 or frame.shape[1] < 1280:
+        return False
+    if int(np.max(frame)) <= 0:
+        return False
+    from maapetit.agent.navigation.beacon_nav import BeaconNavigator, _is_already_tracking_on_hud
+
+    if _is_already_tracking_on_hud(runtime, frame, npc_name):
+        return True
+    try:
+        return BeaconNavigator(runtime).detect_beacon(frame) is not None
+    except Exception:
+        return False
 
 
 def _navigate_to_shop_npc(
@@ -1131,6 +1189,16 @@ def _navigate_to_shop_npc(
                 pass
 
 
+def _read_dialogue_state(runtime: Runtime, detector: Any, frame: Frame) -> tuple[bool, list[Any], bool]:
+    """Read `(has_bubble, choices, waiting_dots)` using `npc_chat._inspect_frame` (or mock detector)."""
+    if callable(getattr(detector, "has_dialogue_bubble", None)) and callable(getattr(detector, "read_choices", None)):
+        return (bool(detector.has_dialogue_bubble(frame)), list(detector.read_choices(runtime, frame)), False)
+    from maapetit.agent.action.npc_chat import _inspect_frame
+
+    state = _inspect_frame(runtime, detector, frame, allow_choice_ocr=True)
+    return (bool(state.has_bubble or state.in_dialogue), list(state.choices), bool(state.waiting_dots))
+
+
 def _open_shop_via_npc_dialogue(
     runtime: Runtime,
     vision: ShopBulkBuyVision,
@@ -1138,19 +1206,25 @@ def _open_shop_via_npc_dialogue(
     *,
     timeout_s: float = SHOP_DIALOGUE_TIMEOUT_SEC,
     detector=None,
+    detect_door_entry: bool = False,
 ) -> tuple[bool, Frame, str]:
     """Interact with Glenn, navigate dialogue choices safely, and enter the `杂货小物` shop tab."""
     if detector is None:
         from maapetit.agent.daily.exploration import DialogueDetector
 
-        detector = DialogueDetector()
+        detector = DialogueDetector(
+            vertical_scale_fn=lambda: getattr(runtime, "capture_vertical_scale", 1.0),
+            horizontal_scale_fn=lambda: getattr(runtime, "capture_horizontal_scale", 1.0),
+        )
 
     deadline = task_time.monotonic() + max(5.0, float(timeout_s))
     interact_attempts = 0
     submenu_clicked = False
     last_interact_at = -1e9
     last_choice_at = -1e9
+    logged_unknown_choices = False
     frame = runtime.capture()
+    started_indoors = _is_indoors_hud(runtime, frame)
 
     while not runtime.stopped and task_time.monotonic() < deadline:
         tab_ok, frame, tab_reason = _ensure_grocery_tab_active(runtime, vision, frame, allow_switch=True)
@@ -1161,8 +1235,7 @@ def _open_shop_via_npc_dialogue(
             return (False, frame, "wrong_shop_tab")
 
         now = task_time.monotonic()
-        has_bubble = bool(detector.has_dialogue_bubble(frame))
-        choices = list(detector.read_choices(runtime, frame)) if callable(getattr(detector, "read_choices", None)) else []
+        has_bubble, choices, waiting_dots = _read_dialogue_state(runtime, detector, frame)
 
         if choices:
             shop_choice = next((c for c in choices if _classify_shop_dialogue_choice(c.text) == "shop"), None)
@@ -1181,7 +1254,16 @@ def _open_shop_via_npc_dialogue(
                     last_choice_at = task_time.monotonic()
                     frame = runtime.capture()
                     continue
+            if not logged_unknown_choices:
+                logged_unknown_choices = True
+                labels = " / ".join(str(getattr(c, "text", "") or "") for c in choices)
+                runtime.log(f"【商店进货】当前对话选项未命中已知进店关键词：{labels}")
             runtime.sleep(0.30)
+            frame = runtime.capture()
+            continue
+
+        if waiting_dots:
+            runtime.sleep(0.35)
             frame = runtime.capture()
             continue
 
@@ -1190,10 +1272,23 @@ def _open_shop_via_npc_dialogue(
             frame = runtime.capture()
             continue
 
+        # If pressing F outside the shop door transitioned us indoors (or left the tracking beacon active indoors),
+        # stop pressing F at the doorway and let caller run the indoor BeaconNavigator leg to Glenn's counter.
+        if (
+            detect_door_entry
+            and interact_attempts >= 1
+            and (now - last_interact_at) >= 1.8
+            and _is_indoors_hud(runtime, frame)
+            and (not started_indoors or _tracking_beacon_still_active(runtime, frame, npc_name))
+            and not _npc_interact_prompt_visible(runtime, frame, (npc_name,))
+        ):
+            runtime.log(f"【商店进货】检测到已进入「{npc_name}」室内商店，切换室内信标寻路靠近柜台。")
+            return (False, frame, "entered_shop_indoors")
+
         if interact_attempts < 4 and (now - last_interact_at) >= 1.2:
             interact_attempts += 1
             runtime.log(f"【商店进货】尝试与「{npc_name}」对话（第 {interact_attempts}/4 次）……", detail=True)
-            runtime.press_key("interact", post_delay=0.90)
+            runtime.press_key("interact", post_delay=1.20 if (detect_door_entry and interact_attempts == 1) else 0.90)
             last_interact_at = task_time.monotonic()
             frame = runtime.capture()
             continue
@@ -1217,7 +1312,10 @@ def _close_shop_to_main_hud(
     if detector is None:
         from maapetit.agent.daily.exploration import DialogueDetector
 
-        detector = DialogueDetector()
+        detector = DialogueDetector(
+            vertical_scale_fn=lambda: getattr(runtime, "capture_vertical_scale", 1.0),
+            horizontal_scale_fn=lambda: getattr(runtime, "capture_horizontal_scale", 1.0),
+        )
 
     for _ in range(max_attempts):
         if runtime.stopped:
@@ -1228,7 +1326,7 @@ def _close_shop_to_main_hud(
                 return True
         if _cancel_if_safe(runtime, vision, frame):
             continue
-        choices = list(detector.read_choices(runtime, frame)) if callable(getattr(detector, "read_choices", None)) else []
+        has_bubble, choices, waiting_dots = _read_dialogue_state(runtime, detector, frame)
         if choices:
             exit_choice = next(
                 (c for c in choices if any(kw in _compact_dialogue_text(c.text) for kw in SHOP_EXIT_CHOICE_KEYWORDS)),
@@ -1237,7 +1335,10 @@ def _close_shop_to_main_hud(
             if exit_choice is not None:
                 runtime.click_box(exit_choice.box, post_delay=0.55)
                 continue
-        if detector.has_dialogue_bubble(frame):
+        if waiting_dots:
+            runtime.sleep(0.35)
+            continue
+        if has_bubble:
             runtime.press_key("skip", post_delay=0.45)
             continue
         runtime.press_key("menu", post_delay=0.65)
@@ -1337,10 +1438,27 @@ def run_shop_bulk_buy(
         nav_ok = _navigate_to_shop_npc(
             runtime,
             shop_npc,
+            timeout_s=55.0,
             tracker=nav_tracker,
             navigator_factory=nav_factory,
             canceler=nav_canceler,
         )
+        if not nav_ok and not runtime.stopped and nav_tracker is None and nav_factory is None:
+            runtime.log(f"【商店进货】首次直走寻路受建筑/地形阻挡，尝试自动复位回开阔码头后再寻路「{shop_npc}」……")
+            try:
+                from maapetit.agent.action.auto_recovery import recover_position
+
+                if recover_position(runtime, for_fishing=False) and not runtime.stopped:
+                    nav_ok = _navigate_to_shop_npc(
+                        runtime,
+                        shop_npc,
+                        timeout_s=60.0,
+                        tracker=nav_tracker,
+                        navigator_factory=nav_factory,
+                        canceler=nav_canceler,
+                    )
+            except Exception as exc:
+                runtime.log(f"【商店进货】复位绕行异常（{exc}）。")
         if not nav_ok:
             reason = "manual_stop" if runtime.stopped else "shop_nav_failed"
             runtime.log(f"【商店进货】未能寻路到达「{shop_npc}」，任务已安全停止。")
@@ -1350,7 +1468,27 @@ def run_shop_bulk_buy(
             vision,
             shop_npc,
             detector=dialogue_detector,
+            detect_door_entry=(nav_tracker is None and nav_factory is None),
         )
+        if not tab_ok and tab_reason == "entered_shop_indoors" and not runtime.stopped:
+            indoor_ok = _navigate_to_shop_npc(
+                runtime,
+                shop_npc,
+                timeout_s=35.0,
+                tracker=nav_tracker,
+                navigator_factory=nav_factory,
+                canceler=nav_canceler,
+            )
+            if indoor_ok and not runtime.stopped:
+                tab_ok, frame, tab_reason = _open_shop_via_npc_dialogue(
+                    runtime,
+                    vision,
+                    shop_npc,
+                    detector=dialogue_detector,
+                    detect_door_entry=False,
+                )
+            else:
+                tab_reason = "manual_stop" if runtime.stopped else "shop_indoor_nav_failed"
 
     if not tab_ok:
         if tab_reason == "wrong_shop_tab":
@@ -1372,10 +1510,10 @@ def run_shop_bulk_buy(
         # Reset list scroll back to top before searching for the next item so top items are never missed
         if scroll_offset > 0:
             runtime.log(f"切换目标【{item_name}】前先将商品列表滚回顶部。", detail=True)
-            runtime.scroll(640, 380, dy=240 * scroll_offset, steps=3 * scroll_offset, post_delay=0.45)
+            runtime.scroll(895, 340, dy=240 * scroll_offset, steps=3 * scroll_offset, post_delay=0.45)
             scroll_offset = 0
 
-        scrolled_down_once = False
+        scrolled_down_steps = 0
         scrolled_top_once = False
 
         for round_idx in range(1, loops + 1):
@@ -1389,10 +1527,10 @@ def run_shop_bulk_buy(
                 break
 
             card = vision.find_item_card(frame, item_key)
-            if card is None and not scrolled_down_once:
-                scrolled_down_once = True
-                runtime.log(f"当前视野未找到「{item_name}」商品卡片，向下滚动一次查找。", detail=True)
-                runtime.scroll(640, 380, dy=-240, steps=3, post_delay=0.45)
+            while card is None and scrolled_down_steps < 3 and not runtime.stopped:
+                scrolled_down_steps += 1
+                runtime.log(f"当前视野未找到「{item_name}」商品卡片，向下滚动查找（第 {scrolled_down_steps}/3 次）。", detail=True)
+                runtime.scroll(895, 340, dy=-240, steps=3, post_delay=0.45)
                 scroll_offset += 1
                 frame = runtime.capture()
                 card = vision.find_item_card(frame, item_key)
@@ -1401,7 +1539,7 @@ def run_shop_bulk_buy(
                 scrolled_top_once = True
                 up_steps = max(2, scroll_offset or 2)
                 runtime.log(f"向下未找到「{item_name}」，尝试滚回列表顶部复查。", detail=True)
-                runtime.scroll(640, 380, dy=240 * up_steps, steps=3 * up_steps, post_delay=0.45)
+                runtime.scroll(895, 340, dy=240 * up_steps, steps=3 * up_steps, post_delay=0.45)
                 scroll_offset = 0
                 frame = runtime.capture()
                 card = vision.find_item_card(frame, item_key)

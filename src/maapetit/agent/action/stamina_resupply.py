@@ -64,6 +64,7 @@ def run_stamina_resupply_chain(
     npc_name: str = DEFAULT_RESUPPLY_NPC,
     recipe: str = DEFAULT_RESUPPLY_RECIPE,
     shop_loops: int = DEFAULT_RESUPPLY_LOOPS,
+    cook_max_rounds: int = 20,
     max_quality: str = DEFAULT_RESUPPLY_QUALITY,
     appliance_target: str = "any",
     return_to_coast: bool = True,
@@ -82,7 +83,7 @@ def run_stamina_resupply_chain(
         deploy_portable_appliance,
         stow_portable_appliance,
     )
-    from maapetit.agent.action.shop_bulk_buy import run_shop_bulk_buy
+    from maapetit.agent.action.shop_bulk_buy import _is_indoors_hud, run_shop_bulk_buy
 
     shop_fn = shop_runner or run_shop_bulk_buy
     deploy_fn = deploy_runner or deploy_portable_appliance
@@ -136,6 +137,23 @@ def run_stamina_resupply_chain(
             stop_reason=reason,
         )
 
+    # 1.5. Portable cooking appliances cannot be placed inside Glenn's indoor shop.
+    #      If we are still indoors after closing the shop UI, recover outdoors onto the open home beach first.
+    if not runtime.stopped and not expired():
+        try:
+            if _is_indoors_hud(runtime):
+                runtime.log("【自动补给】进货完成且当前位于室内商店，先自动复位回室外开阔海滩再摆放便携厨具……")
+                if not recover_fn(runtime, expired=expired, for_fishing=False):
+                    runtime.log("【自动补给】未能离开室内商店回到室外开阔地，中止烹饪。")
+                    return StaminaResupplyResult(
+                        False,
+                        meat_deals=meat_deals,
+                        egg_deals=egg_deals,
+                        stop_reason="exit_shop_indoors_failed",
+                    )
+        except Exception as exc:
+            runtime.log(f"【自动补给】检查室内状态异常（{exc}），继续尝试摆放便携厨具。", detail=True)
+
     # 2. Deploy portable cooking appliance, cook stamina dish until ingredients run out, then stow.
     vision = cooking_vision or CookingVision(
         horizontal_scale_fn=lambda: getattr(runtime, "capture_horizontal_scale", 1.0),
@@ -170,7 +188,7 @@ def run_stamina_resupply_chain(
         cook_res = cook_fn(
             runtime,
             vision,
-            max_rounds=0,
+            max_rounds=max(0, int(cook_max_rounds)),
             max_quality=resolved_quality,
             recipe=resolved_recipe,
             auto_max_batch=True,
@@ -252,6 +270,7 @@ class StaminaResupplyAction(CustomAction):
             npc_name=str(params.get("shop_npc") or DEFAULT_RESUPPLY_NPC),
             recipe=str(params.get("recipe") or DEFAULT_RESUPPLY_RECIPE),
             shop_loops=int(params.get("shop_loops", DEFAULT_RESUPPLY_LOOPS) or DEFAULT_RESUPPLY_LOOPS),
+            cook_max_rounds=int(params.get("cook_max_rounds", 20) if params.get("cook_max_rounds") is not None else 20),
             max_quality=str(params.get("max_quality") or DEFAULT_RESUPPLY_QUALITY),
             appliance_target=str(params.get("appliance_target") or "any"),
             return_to_coast=bool(params.get("return_to_coast", False)),

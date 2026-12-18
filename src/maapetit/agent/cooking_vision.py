@@ -302,10 +302,14 @@ class CookingVision:
 
     def __init__(
         self,
-        image_root: Path = RESOURCE / "image" / "exploration",
+        image_root: Path | None = None,
         *,
         horizontal_scale_fn: Callable[[], float] | None = None,
     ):
+        if image_root is None:
+            cooking_dir = RESOURCE / "image" / "cooking"
+            exploration_dir = RESOURCE / "image" / "exploration"
+            image_root = cooking_dir if (cooking_dir / "cook_start_btn.png").is_file() else exploration_dir
         self._image_root = image_root
         self._horizontal_scale_fn = horizontal_scale_fn
         self._scaled_cache: dict[tuple[int, float], Frame] = {}
