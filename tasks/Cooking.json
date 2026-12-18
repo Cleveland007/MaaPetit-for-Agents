@@ -640,6 +640,69 @@
         }
       }
     },
+    "ShopBuy_AutoNavigate": {
+      "type": "switch",
+      "label": "$option.ShopBuy_AutoNavigate.label",
+      "description": "$option.ShopBuy_AutoNavigate.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_ShopBulkBuy": {
+              "custom_action_param": {
+                "auto_navigate_shop": true,
+                "shop_npc": "格连",
+                "close_shop_after": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_ShopBulkBuy": {
+              "custom_action_param": {
+                "auto_navigate_shop": false,
+                "close_shop_after": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "StaminaResupply_ReturnCoast": {
+      "type": "switch",
+      "label": "$option.StaminaResupply_ReturnCoast.label",
+      "description": "$option.StaminaResupply_ReturnCoast.description",
+      "default_case": "No",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on",
+          "pipeline_override": {
+            "MaaPetit_StaminaResupply": {
+              "custom_action_param": {
+                "return_to_coast": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_StaminaResupply": {
+              "custom_action_param": {
+                "return_to_coast": false
+              }
+            }
+          }
+        }
+      ]
+    },
     "PortableAppliance_Target": {
       "type": "select",
       "label": "$option.PortableAppliance_Target.label",
@@ -855,7 +918,27 @@
       },
       "option": [
         "ShopBuy_Items",
-        "ShopBuy_Loops"
+        "ShopBuy_Loops",
+        "ShopBuy_AutoNavigate"
+      ]
+    },
+    {
+      "name": "stamina_resupply",
+      "label": "$task.stamina_resupply.label",
+      "description": "$task.stamina_resupply.description",
+      "group": [
+        "periodic"
+      ],
+      "default_check": false,
+      "entry": "MaaPetit_StaminaResupply",
+      "controller": [
+        "petit_windows",
+        "petit_linux_gamescope",
+        "petit_linux_portal",
+        "petit_macos"
+      ],
+      "option": [
+        "StaminaResupply_ReturnCoast"
       ]
     }
   ]

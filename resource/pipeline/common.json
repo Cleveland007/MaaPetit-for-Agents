@@ -378,7 +378,24 @@
       },
       "loops": 10,
       "use_custom_loops": false,
-      "custom_loops": 15
+      "custom_loops": 15,
+      "auto_navigate_shop": false,
+      "shop_npc": "格连",
+      "close_shop_after": false
+    },
+    "timeout": 1800000
+  },
+  "MaaPetit_StaminaResupply": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "maapetit.stamina_resupply",
+    "custom_action_param": {
+      "shop_npc": "格连",
+      "recipe": "肉饼蒸蛋",
+      "shop_loops": 10,
+      "max_quality": "blue",
+      "appliance_target": "any",
+      "return_to_coast": false
     },
     "timeout": 1800000
   },
