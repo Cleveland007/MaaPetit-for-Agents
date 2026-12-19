@@ -90,8 +90,8 @@
               "file": "manual/features/pond-fishing.md",
               "title": { "zh-cn": "鱼塘自动钓鱼", "en-us": "Pond Auto-Fishing" },
               "description": {
-                "zh-cn": "沿鱼塘岸边白线路线自动巡逻钓鱼：路线铺法、环形闭环最佳实践、参数选项与排障。",
-                "en-us": "Pondside white-line auto-fishing: track layout, closed-loop best practices, options, and troubleshooting."
+                "zh-cn": "沿鱼塘岸边白线或水岸线自动巡逻钓鱼：路线铺法、环形闭环最佳实践、参数选项与排障。",
+                "en-us": "Pondside white-line or water-edge auto-fishing: track layout, closed-loop best practices, options, and troubleshooting."
               }
             },
             {
@@ -244,6 +244,15 @@
           }
         },
         {
+          "slug": "develop/game-audio",
+          "file": "develop/game-audio.md",
+          "title": { "zh-cn": "游戏音频采集", "en-us": "Game Audio Capture" },
+          "description": {
+            "zh-cn": "共享音频采集组件：进程与系统回环、20 ms 音频块接口、时间戳语义、性能与隐私边界。",
+            "en-us": "The shared audio capture: process and system loopback, the 20 ms block interface, timestamp semantics, performance, and privacy."
+          }
+        },
+        {
           "slug": "develop/notification-delivery-ipc",
           "file": "develop/notification-delivery-ipc.md",
           "title": { "zh-cn": "外部通知投递 IPC v2", "en-us": "External Notification Delivery IPC v2" },
@@ -268,6 +277,15 @@
           "description": {
             "zh-cn": "分支协作、提交规范、改动边界、实机验收与开源许可注意事项。",
             "en-us": "Branch workflow, commit conventions, scope guidelines, in-game verification, and licensing."
+          }
+        },
+        {
+          "slug": "develop/non-goals",
+          "file": "develop/non-goals.md",
+          "title": { "zh-cn": "功能永久不予实现声明", "en-us": "Permanent Non-Goals Statement" },
+          "description": {
+            "zh-cn": "明确七项永久不予实现的功能红线、决策效力与项目长期维护立场。",
+            "en-us": "Seven permanently out-of-scope features, technical red lines, and long-term project stance."
           }
         },
         {

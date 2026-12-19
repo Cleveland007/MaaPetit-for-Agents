@@ -205,6 +205,17 @@ uv run python scripts/optimize_onnx_models.py --check
 
 `--check` 校验 Opset、FP32 输入输出、`Conv.kernel_shape`、FP16-B 的 `Cast` 完整性以及转换幂等性；全部 `PASS` 后再提交模型与 `build/resource-models.lock.json`。`--validate-runtime` 需要当前环境存在可用的 ONNX Runtime 或 `cv2.dnn` 后端，否则判定失败。
 
+## 完整性清单与签名（integrity-manifest）
+
+正式打包（scripts/release.py、scripts/release_macos.py、scripts/package_linux.py）会在 staging 目录生成 integrity-manifest.json，记录 Tier 1（启动与跑任务前必算 SHA-256 的核心文件）、Tier 2（其余静态出厂文件）以及防注入的 watched_dirs，随后用 Ed25519 私钥签出 integrity-manifest.sig。客户端离线验签，只提示、不阻断启动或任务。
+
+- 签名需要 OpenSSL 3：脚本依次尝试 OPENSSL_BIN、openssl、/opt/homebrew/opt/openssl@3/bin/openssl 等路径；macOS 自带的 LibreSSL 不支持 Ed25519 的 pkeyutl -rawin。
+- 首次发版前生成一次密钥对：openssl genpkey -algorithm ED25519 -out integrity_private.pem，再从 openssl pkey -in integrity_private.pem -pubout -outform DER 的输出取最后 32 字节公钥，填入 client/src-tauri/crates/maapetit-core/src/integrity.rs 的公钥常量；私钥全文存入 GitHub Actions Secret INTEGRITY_SIGNING_KEY。
+- 未配置 secret 时打包脚本跳过签名并打印警告，构建不会失败；公钥仍为全 0 占位时，客户端会把发布包判为 unofficial_build。上游仓库正式发版工作流已默认启用 MAAPETIT_REQUIRE_INTEGRITY_SIGNATURE=1，缺签名会直接失败（本地或 fork 构建未设置时跳过签名并告警）。
+- 校验覆盖清单内文件与 watched_dirs：tasks/、options/、resource/pipeline/、resource/platforms/、maapetit/、dist/ 为递归扫描，python/ 与 site-packages/ 仅非递归扫描启动/路径钩子；config/、cache/、logs/、debug/、debug_exports/、assets/、exports/ 等运行时目录不参与。复制嵌入式 runtime 时会剔除 .pyc 缓存；staging 中已存在的裸 .pyc/.pyo 仍会纳入清单与校验，校验仅忽略 __pycache__/ 与 .pdb。清单绑定 platform 与 client_version，本地离线校验无法识别同 client_version 回滚到旧官方包。
+- 签名自检与边界：配置 INTEGRITY_SIGNING_KEY 时，打包脚本会派生公钥并与 integrity.rs 中的 OFFICIAL_PUBLIC_KEY 比对，全 0 占位或不匹配时直接中止构建；Windows 的 Uninstall.exe 列入忽略名单，macOS 的 Contents/MacOS/MaaPetit 位于 Contents/Resources/runtime 之外，由 Apple Bundle codesign 与公证覆盖。
+- 本地调试构建（debug_assertions）显示 dev_build，不参与官方签名判定。
+
 ## 许可证收集与目标机器环境
 
 - **许可证自动归档**：打包脚本在生成运行包时，会完整保留嵌入式 Python 及各 wheel 自带的 `*.dist-info` 许可文件、MaaFramework SDK 许可证、`licenses/` 目录与 `THIRD_PARTY_NOTICES.md`，并自动扫描已安装的前端 npm 包以及本次构建用到的 Rust crates 许可文件，统一写入运行包的 `licenses/dependencies/` 目录及清单文件。
@@ -227,4 +238,4 @@ uv run python scripts/optimize_onnx_models.py --check
 
 安装器使用每用户权限，默认目录为 `%LOCALAPPDATA%\Programs\MaaPetit`；拒绝磁盘根目录、Temp、Program Files 与 Windows 目录。覆盖升级保留 `config/`、`cache/`、`logs/`、`debug/`、`debug_exports/`，卸载默认也保留这些目录与系统凭据（静默 `/S` 不删除用户数据与系统凭据、绝不触发 UAC，仍会清理指向当前安装目录的旧版注册表启动项，在非管理员权限下则跳过自启动计划任务清理）。所有交互式卸载（无论是否选择删除数据）都会清理指向当前安装目录的自启动计划任务（必要时触发 UAC）与旧版注册表启动项；仅当选择删除数据时才会移除上述运行期目录，且仅当卸载的是已注册主安装实例时才会一并清理对应项目的系统凭据与配置加密主密钥。安装前须关闭 MaaPetit；安装向导支持简体中文与英文。
 
-自动更新默认每 30 分钟静默检查并下载，可在设置中关闭或选择 15/30/60/360 分钟。顶栏进度环只展示下载状态，就绪后变为下载箭头；点击箭头且无任务运行时才应用并重启。软件内更新始终优先 ZIP/增量补丁，不能把 setup.exe 当成补丁。升级后交互启动显示本次更新日志；首次安装与无人值守自启动不会弹出。
+启动时检查更新，之后每 6 小时检查一次。恢复网络、切回窗口时仅在到期后补查，也可随时手动检查。更新下载完成后，客户端会在空闲时自动安装并重启。软件内更新始终优先 ZIP/增量补丁，不能把 setup.exe 当成补丁。升级后交互启动显示本次更新日志；首次安装与无人值守自启动不会弹出。

@@ -27,7 +27,7 @@ MaaPetit implements the MaaFramework ProjectInterface v2 contract split across a
 | `agent` | `object` | `child_exec`, `child_args` | Spawns `./python/python.exe -u ./agent/main.py <socket_id>` (auto-resolved on Linux) |
 | `group` | `object[]` | 6 task groups | UI grouping metadata (`routine`, `game_control`, `periodic`, `experimental`, `daily`, `developer`) |
 | `telemetry` | `object` | `sentry` config | Production crash/trace DSN and diagnostic upload endpoints |
-| `import` | `string[]` | 10 relative paths | Ordered list of `options/*.json` and `tasks/*.json` fragments |
+| `import` | `string[]` | 17 relative paths | Ordered list of `options/*.json` and `tasks/*.json` fragments |
 | `task` | `object[]` | `[]` | Empty in root manifest; populated from `import` files |
 
 ### Controller Contracts (`petit_windows`, `petit_linux_gamescope`, `petit_linux_portal`)
@@ -123,15 +123,21 @@ Hidden/developer tasks exist for developer testing and manual UI snapshot calibr
 
 1. `options/GameKeys.json`
 2. `options/Runtime.json`
-3. `tasks/StartGame.json`
-4. `tasks/Routine.json`
-5. `tasks/Fishing.json`
-6. `tasks/Cooking.json`
-7. `tasks/CloseGame.json`
-8. `tasks/Daily.json`
-9. `tasks/Exploration.json`
-10. `tasks/Presets.json`
-11. `tasks/AutoRecovery.json`
+3. `options/Gathering.json`
+4. `options/MacOSHost.json`
+5. `tasks/StartGame.json`
+6. `tasks/Routine.json`
+7. `tasks/Fishing.json`
+8. `tasks/Cooking.json`
+9. `tasks/TreeChopping.json`
+10. `tasks/CloseGame.json`
+11. `tasks/Daily.json`
+12. `tasks/Exploration.json`
+13. `tasks/Gathering.json`
+14. `tasks/Navigation.json`
+15. `tasks/Presets.json`
+16. `tasks/AutoRecovery.json`
+17. `tasks/CustomMovement.json`
 
 ## Presets Reference (`tasks/Presets.json`)
 
@@ -166,7 +172,8 @@ Hidden/developer tasks exist for developer testing and manual UI snapshot calibr
 | `close_game` | `tasks/CloseGame.json` | `MaaPetit_CloseGame` | `game_control` | `false` | `CloseGame_Mode` |
 | `coastal_patrol_test` | `tasks/Fishing.json` | `MaaPetit_CoastalPatrolTest` | `developer` (hidden) | `false` | None |
 | `inspect_daily_ui` | `tasks/Fishing.json` | `MaaPetit_InspectUI` | `developer` (hidden) | `false` | `Inspect_Tag` |
-| `auto_recovery` | `tasks/AutoRecovery.json` | `MaaPetit_AutoRecovery` | `experimental` | `false` | `AutoRecovery_CustomMovement` switch with an ordered list of steps in `AutoRecovery_Movements` |
+| `auto_recovery` | `tasks/AutoRecovery.json` | `MaaPetit_AutoRecovery` | `experimental` | `false` | `AutoRecovery_UseStarCode` (off by default) enables `AutoRecovery_StarCode` on Windows; `AutoRecovery_CustomMovement` switch with an ordered list of steps in `AutoRecovery_Movements` |
+| `custom_movement` | `tasks/CustomMovement.json` | `MaaPetit_CustomMovement` | `experimental` | `false` | `CustomMovement_Movements` with an ordered list of movement or wait steps |
 | `daily_routine` | `tasks/Daily.json` | `MaaPetit_DailyRoutine` | `daily` (dev placeholder) | `false` | `Daily_Modules`, `Daily_T1_Modules`, `Daily_T2_Modules`, `Daily_BuyStarAnchors`, `Daily_CropMarketMinRatio`, `Daily_StarExpressMaxOrders`, `Daily_ReturnHome`, `Daily_SkipCompletedToday`, `Daily_LittleCornerBrowseCount`, `Daily_DeleteReadMail`, `GameKey_Phone`, `GameKey_Map`, `GameKey_Backpack`, `GameKey_Interact` |
 | `crop_market_check` | `tasks/Daily.json` | `MaaPetit_CropMarket` | `daily` (dev placeholder) | `false` | `Daily_CropMarketMinRatio`, `GameKey_Map`, `GameKey_Interact` |
 | `galactic_bazaar_daily` | `tasks/Daily.json` | `MaaPetit_GalacticBazaar` | `daily` (dev placeholder) | `false` | `GameKey_Map`, `GameKey_Phone` |
@@ -243,7 +250,7 @@ All 13 Resident Assist items are `switch` options (`Yes` / `No`) overriding thei
 | `CoastalFishing_MaxCatches` | `fishing_coastal` | `select` | `unlimited`, `20`, `50`, `100` | `"unlimited"` |
 | `CoastalFishing_CustomStop` | `fishing_coastal` | `switch` | `Yes` (reveals `CoastalFishing_CustomStopLimits`), `No` | `"No"` |
 | `CoastalFishing_CustomStopLimits` | `fishing_coastal` | `input` | `target_catches`, `max_duration_minutes` (`^[1-9][0-9]*$`, `min_filled: 1`) | `""` / `""` |
-| `CoastalFishing_AutoRecover` | `fishing_coastal` | `switch` | `Yes`, `No` | `"No"` |
+| `CoastalFishing_AutoRecover` | `fishing_coastal` | `switch` | `Yes` (reveals `CoastalFishing_UseStarCode` -> `CoastalFishing_StarCode`, Windows only), `No` | `"No"` |
 | `CoastalFishing_TargetQuality` | `fishing_coastal` | `select` | `all`, `gold_priority`, `gold_only` | `"all"` |
 | `CoastalFishing_AutoEat` | `fishing_coastal` | `switch` | `Yes`, `No` | `"Yes"` |
 | `CoastalFishing_RecordHarvest` | `fishing_coastal` | `switch` | `Yes`, `No` | `"Yes"` |

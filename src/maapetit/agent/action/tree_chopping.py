@@ -31,14 +31,12 @@ from maapetit.agent.client_config import parse_custom_param
 from maapetit.agent import diagnostics
 from maapetit.agent.daily.exploration import DialogueDetector, PickupDetector
 from maapetit.agent.daily.runtime import Runtime
-from maapetit.agent.fishing_vision import (
+from maapetit.agent.ui_overlays import (
     CENTER_TOAST_ROI,
-    MAX_EAT_ATTEMPTS,
     MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS,
-    NO_STAMINA_KEYWORDS,
-    dismiss_fishing_blocking_popup,
+    dismiss_blocking_popup as dismiss_fishing_blocking_popup,
 )
-from maapetit.agent.food_vision import FoodVision
+from maapetit.agent.stamina import FoodVision, StaminaService
 from maapetit.agent.game_view import display_profile
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.navigation.models import NavigationError
@@ -108,12 +106,17 @@ CHOP_HOLD_POLL_S: float = 0.35  # Stamina / empty-tile checks while the button i
 HOLD_EMPTY_PROBE_FROM_S: float = 0.7
 DEFAULT_PICKUP_HOLD_S: float = 1.0
 DEFAULT_WALK_STEP_S: float = 0.22
-DEFAULT_MAX_GRID_STEPS: int = 600
+# Safety stop for a run that walks on without chopping (off the route, or round a loop road): this many steps in a
+# row with no tree coming down. It counts from the last tree, so a long route is never cut short (a fixed 600 steps
+# for the whole run stopped a 12-17 run at its 205th tree). Over 13 logged runs a tree came down every ~3 steps
+# (p99 11); the longest gap, 18 steps, was a U-turn at the end of a leg. 100 steps of walking take ~1 min.
+DEFAULT_MAX_STEPS_WITHOUT_TREE: int = 100
 DEFAULT_MAX_TREES: int = 0  # 0 = unlimited until end of tile route
 # The task's default tile pair (matches the option defaults in `tasks/TreeChopping.json`).
 DEFAULT_ROUTE_TILE_PRESET: str = "square_stone_tan"
-# Route styles: 耕种土路 + 绿茵场 white line (the task default), or the older colored road tiles.
+# Route styles: 耕种土路 + 绿茵场 white line (the task default), low-angle backward white line, or older colored tiles.
 ROUTE_STYLE_LINE: str = "line"
+ROUTE_STYLE_LOW_ANGLE_BACKWARD: str = "low_angle_backward"
 ROUTE_STYLE_TILES: str = "tiles"
 DEFAULT_ROUTE_STYLE: str = ROUTE_STYLE_LINE
 
@@ -143,6 +146,12 @@ class TreeChoppingResult:
     grid_steps: int
     food_eaten: int
     stop_reason: str
+
+    @classmethod
+    def stamina_stop(cls, food: FoodVision, trees: int, steps: int, eaten: int) -> TreeChoppingResult:
+        if food.metrics.blocked:
+            return cls(False, trees, steps, eaten, food.metrics.stop_code)
+        return cls(True, trees, steps, eaten, "no_stamina")
 
 
 def _frame_ground_mad(prev_bgr: Frame | None, curr_bgr: Frame | None) -> float:
@@ -476,6 +485,11 @@ def _parse_chop_hold_s(value: object) -> float:
     return min(MAX_CHOP_HOLD_S, max(MIN_CHOP_HOLD_S, seconds))
 
 
+def _parse_max_steps_without_tree(params: Mapping[str, Any]) -> int:
+    """Step budget per tree from the action params (no task option sets it), at least 10 steps."""
+    return max(10, int(params.get("max_steps_without_tree", DEFAULT_MAX_STEPS_WITHOUT_TREE)))
+
+
 def chop_plan_zh(chop_hits: int, chop_interval_s: float, chop_hold_s: float) -> str:
     """How each tree is swung at, for the start log line."""
     if chop_hold_s > 0.0:
@@ -507,14 +521,7 @@ def _has_low_stamina_signal(
 ) -> bool:
     if frame is None:
         return False
-    if food_vision.ready or food_vision.toast_ready:
-        st = food_vision.inspect(frame)
-        if st.low_stamina_toast or (st.hud_visible and st.hunger_zero):
-            return True
-    if callable(getattr(runtime, "find_text", None)):
-        if runtime.find_text(NO_STAMINA_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame) is not None:
-            return True
-    return False
+    return StaminaService(runtime, food_vision).low_signal(frame)
 
 
 def _nudge_offset_xy(
@@ -764,9 +771,6 @@ def _execute_chop_and_pickup(
         runtime.sleep(first_wait)
         mid_frame = runtime.capture()
         if _has_low_stamina_signal(runtime, food_vision, mid_frame):
-            if stamina_retries >= MAX_EAT_ATTEMPTS:
-                runtime.log("挥斧时检测到体力耗尽且无法继续恢复，自动砍树安全停止。")
-                return ("no_stamina", eaten_total, tree_dir)
             stamina_retries += 1
             ok_rec, eaten_rec, after_eat = _ensure_stamina(
                 runtime,
@@ -774,6 +778,7 @@ def _execute_chop_and_pickup(
                 vision,
                 food_vision,
                 mid_frame,
+                attempts=stamina_retries - 1,
                 auto_eat=auto_eat,
                 force_eat=True,
                 dialogue_detector=dialogue_detector,
@@ -904,9 +909,6 @@ def _hold_chop(
             return ("no_tree", eaten)
         if not low:
             break
-        if recoveries >= MAX_EAT_ATTEMPTS:
-            runtime.log("挥斧时检测到体力耗尽且无法继续恢复，自动砍树安全停止。")
-            return ("no_stamina", eaten)
         recoveries += 1
         runtime.log(f"长按挥斧到 {held:.1f} 秒时体力不足，先补充体力再继续。", detail=True)
         ok_rec, eaten_rec, after_eat = _ensure_stamina(
@@ -914,7 +916,8 @@ def _hold_chop(
             adapter,
             vision,
             food_vision,
-            runtime.capture(),
+            frame,
+            attempts=recoveries - 1,
             auto_eat=auto_eat,
             force_eat=True,
             dialogue_detector=dialogue_detector,
@@ -1538,6 +1541,17 @@ def _log_stopped_summary(runtime: Runtime, trees_chopped: int) -> None:
     runtime.log(f"自动砍树已停止（共完成 {trees_chopped} 处砍树点）。", after_stop=True)
 
 
+def _steps_without_tree_stop(
+    runtime: Runtime, budget: int, trees_chopped: int, grid_steps: int, food_eaten: int
+) -> TreeChoppingResult:
+    """End a run that walked `budget` steps in a row without a tree coming down (`DEFAULT_MAX_STEPS_WITHOUT_TREE`)."""
+    runtime.log(
+        f"连续 {budget} 步没有砍到树，自动砍树停止（共完成 {trees_chopped} 处砍树点）。"
+        "请检查角色是否走偏了路线，或路线是否首尾相连成环。"
+    )
+    return TreeChoppingResult(False, trees_chopped, grid_steps, food_eaten, "steps_without_tree")
+
+
 def run_tree_chopping_loop(
     runtime: Runtime,
     adapter: ForegroundInput,
@@ -1548,17 +1562,25 @@ def run_tree_chopping_loop(
 ) -> TreeChoppingResult:
     """Run one auto tree-chopping route; a manual stop always ends as `stopped`, never as success.
 
-    `route_style`: `"line"` follows the 绿茵场 white line on 耕种土路 (`tree_chopping_line_route`), `"tiles"`
-    the colored road tiles (`tile_preset`).
+    `route_style`: `"line"` follows the 绿茵场 white line on 耕种土路 (`tree_chopping_line_route`; with
+    `line_walk="side"` sideways, every tree on the `tree_side` side: `tree_chopping_side`), `"tiles"` the colored
+    road tiles (`tile_preset`).
 
     Stopping can also surface inside a step as an ordinary-looking outcome (an eat cut short reads as
     "no stamina", a capture as an empty frame), so the final result is re-checked against the stop flag.
     """
     if route_style == ROUTE_STYLE_LINE:
-        from .tree_chopping_line_route import run_line_route
-
         kwargs.pop("tile_preset", None)
-        result = run_line_route(runtime, adapter, vision, **kwargs)
+        line_walk = str(kwargs.pop("line_walk", None) or "forward").strip().lower()
+        tree_side = kwargs.pop("tree_side", "left")
+        if line_walk == "side":
+            from .tree_chopping_side import run_side_route
+
+            result = run_side_route(runtime, adapter, vision, tree_side=tree_side, **kwargs)
+        else:
+            from .tree_chopping_line_route import run_line_route
+
+            result = run_line_route(runtime, adapter, vision, **kwargs)
     else:
         result = _run_tree_chopping_route(runtime, adapter, vision, **kwargs)
     if runtime.stopped:
@@ -1581,7 +1603,7 @@ def _run_tree_chopping_route(
     auto_eat: bool = True,
     align_camera: bool = True,
     max_trees: int = DEFAULT_MAX_TREES,
-    max_grid_steps: int = DEFAULT_MAX_GRID_STEPS,
+    max_steps_without_tree: int = DEFAULT_MAX_STEPS_WITHOUT_TREE,
     food_vision: FoodVision | None = None,
     pickup_detector: PickupDetector | None = None,
     dialogue_detector: DialogueDetector | None = None,
@@ -1590,9 +1612,7 @@ def _run_tree_chopping_route(
     """Road-vertical (`W` = forward) state machine with `A`/`D` side-spur chopping and corner camera sync."""
     preset = resolve_tile_preset(tile_preset)
     f_vision = (
-        FoodVision(
-            horizontal_scale_fn=lambda: getattr(runtime, "capture_horizontal_scale", 1.0)
-        )
+        FoodVision(runtime=runtime)
         if food_vision is None
         else food_vision
     )
@@ -1716,7 +1736,8 @@ def _run_tree_chopping_route(
         probe_saw_road = False
         leg_confirmed = False
         ox, oy = PLAYER_TILE_CENTER_XY
-        step_cap = max(1, int(max_grid_steps))
+        step_budget = max(1, int(max_steps_without_tree))
+        last_tree_step = 0  # `grid_steps` when the last tree came down: the step budget counts from there.
         tree_cap = max(0, int(max_trees))
 
         def _finish_tree(outcome: str) -> TreeChoppingResult | None:
@@ -1728,7 +1749,7 @@ def _run_tree_chopping_route(
                 return TreeChoppingResult(True, trees_chopped, grid_steps, food_eaten, "max_trees_reached")
             return None
 
-        while grid_steps < step_cap and not runtime.stopped:
+        while grid_steps - last_tree_step < step_budget and not runtime.stopped:
             t_loop = time.perf_counter()
             # Only a walk step (branch C) re-arms these; every other action breaks the walking chain.
             probe, speed_probe = speed_probe, None
@@ -1782,7 +1803,7 @@ def _run_tree_chopping_route(
             )
             food_eaten += eaten_now
             if not ok_stam:
-                return TreeChoppingResult(True, trees_chopped, grid_steps, food_eaten, "no_stamina")
+                return TreeChoppingResult.stamina_stop(f_vision, trees_chopped, grid_steps, food_eaten)
             if frame is None:
                 continue
 
@@ -1940,7 +1961,7 @@ def _run_tree_chopping_route(
                 )
                 food_eaten += eaten_chop
                 if outcome == "no_stamina":
-                    return TreeChoppingResult(True, trees_chopped, grid_steps, food_eaten, "no_stamina")
+                    return TreeChoppingResult.stamina_stop(f_vision, trees_chopped, grid_steps, food_eaten)
                 if outcome == "axe_lost":
                     return TreeChoppingResult(False, trees_chopped, grid_steps, food_eaten, "axe_equip_failed")
                 if outcome == "stopped":
@@ -1959,6 +1980,7 @@ def _run_tree_chopping_route(
                     if live_inline is not None
                     else _ChopMemory(pred_dx=0.0, pred_dy=0.0)
                 )
+                last_tree_step = grid_steps
                 runtime.log(f"已完成第 {trees_chopped} 处砍树点（朝向 {tree_dir} {chop_done_zh(chop_hits, chop_hold_s)} + 长按拾取）。")
                 finished = _finish_tree(outcome)
                 if finished is not None:
@@ -1993,7 +2015,7 @@ def _run_tree_chopping_route(
                 )
                 food_eaten += eaten_spur
                 if outcome == "no_stamina":
-                    return TreeChoppingResult(True, trees_chopped, grid_steps, food_eaten, "no_stamina")
+                    return TreeChoppingResult.stamina_stop(f_vision, trees_chopped, grid_steps, food_eaten)
                 if outcome == "axe_lost":
                     return TreeChoppingResult(False, trees_chopped, grid_steps, food_eaten, "axe_equip_failed")
                 if outcome == "stopped":
@@ -2029,6 +2051,7 @@ def _run_tree_chopping_route(
                 if outcome == "no_tree":
                     runtime.log(f"{side_zh[:2]}这块任务点旁没有树（挥第一斧时角色被带离了主路），已跳过并记住此处。")
                     continue
+                last_tree_step = grid_steps
                 runtime.log(
                     f"已完成第 {trees_chopped} 处砍树点（{side_zh} 进站{chop_done_zh(chop_hits, chop_hold_s)} + 长按拾取）。"
                 )
@@ -2300,10 +2323,9 @@ def _run_tree_chopping_route(
             return TreeChoppingResult(True, trees_chopped, grid_steps, food_eaten, "route_end")
 
         if runtime.stopped:
-            # A manual stop also ends the loop above: report it as stopped, not as the step cap.
+            # A manual stop also ends the loop above: report it as stopped, not as the step budget.
             return TreeChoppingResult(False, trees_chopped, grid_steps, food_eaten, "stopped")
-        runtime.log(f"已达到单趟最大步数保护上限（{step_cap} 步），自动砍树停止（共完成 {trees_chopped} 处砍树点）。")
-        return TreeChoppingResult(True, trees_chopped, grid_steps, food_eaten, "max_steps_reached")
+        return _steps_without_tree_stop(runtime, step_budget, trees_chopped, grid_steps, food_eaten)
     except NavigationError:
         # Key presses and the foreground wait raise once the task is stopped; still tell the player
         # how far the run got. The action wrapper reports the stop itself.
@@ -2324,6 +2346,9 @@ class TreeChoppingAction(CustomAction):
         version = os.environ.get("PI_MAAPETIT_APP_VERSION", "").strip()[:32] or "未知"
         runtime.log(f"自动砍树（版本 {version}）。")
         route_style = str(params.get("route_style") or DEFAULT_ROUTE_STYLE).strip().lower()
+        from maapetit.agent.telemetry import record_task_metrics
+
+        record_task_metrics(route_style=route_style)
         if route_style == "orchard_select":
             from .tree_chopping_orchard import run_orchard
 
@@ -2337,6 +2362,57 @@ class TreeChoppingAction(CustomAction):
                 runtime.log(f"盲砍配置错误：{err}")
                 return False
             return run_blind_tree_route(runtime, layout)
+        if route_style == ROUTE_STYLE_LOW_ANGLE_BACKWARD:
+            from .tree_chopping_low_angle import (
+                parse_low_angle_pitch_u,
+                run_low_angle_backward_route,
+            )
+
+            chop_hold_s = _parse_chop_hold_s(params.get("chop_hold_s"))
+            pickup_hold_s = max(0.20, float(params.get("pickup_hold_s", DEFAULT_PICKUP_HOLD_S)))
+            walk_step_s = max(0.08, float(params.get("walk_step_s", DEFAULT_WALK_STEP_S)))
+            auto_eat = bool(params.get("auto_eat", True))
+            max_trees = max(0, int(params.get("max_trees", DEFAULT_MAX_TREES)))
+            max_steps_without_tree = _parse_max_steps_without_tree(params)
+            raw_pitch = params.get("pitch_u")
+            if raw_pitch in (None, ""):
+                raw_pitch = params.get("pitch_up_dy")
+            pitch_u = parse_low_angle_pitch_u(raw_pitch)
+
+            adapter = runtime._foreground_input()
+            vision = TreeChoppingVision(profile=display_profile(context))
+            dialogue_detector = DialogueDetector(
+                vertical_scale_fn=lambda: runtime.capture_vertical_scale,
+                horizontal_scale_fn=lambda: runtime.capture_horizontal_scale,
+            )
+            reconnect_guard = NetworkReconnectGuard.from_context(
+                getattr(runtime, "context", context),
+                params=params,
+            )
+            result = run_low_angle_backward_route(
+                runtime,
+                adapter,
+                vision,
+                pitch_u=pitch_u,
+                chop_hold_s=chop_hold_s,
+                pickup_hold_s=pickup_hold_s,
+                walk_step_s=walk_step_s,
+                auto_eat=auto_eat,
+                max_trees=max_trees,
+                max_steps_without_tree=max_steps_without_tree,
+                dialogue_detector=dialogue_detector,
+                reconnect_guard=reconnect_guard,
+            )
+            record_task_metrics(
+                route_style=route_style,
+                trees_chopped=int(getattr(result, "trees_chopped", 0)),
+                grid_steps=int(getattr(result, "grid_steps", 0)),
+                eats=int(getattr(result, "food_eaten", 0)),
+                align_camera=True,
+                max_trees=max_trees,
+                stop_reason=str(getattr(result, "stop_reason", "")),
+            )
+            return result.succeeded
         if route_style not in (ROUTE_STYLE_LINE, ROUTE_STYLE_TILES):
             runtime.log(f"未知的路线方案：{route_style}，请在自动砍树中重新选择。")
             return False
@@ -2360,26 +2436,29 @@ class TreeChoppingAction(CustomAction):
         if route_style == ROUTE_STYLE_LINE:
             from maapetit.agent.tree_chopping_line import parse_sun_hours
 
+            line_walk = "side" if str(params.get("line_walk") or "").strip().lower() == "side" else "forward"
             sunrise, sunset, sun_ok = parse_sun_hours(params.get("sunrise"), params.get("sunset"))
-            if not sun_ok:
+            if not sun_ok and line_walk == "forward":  # The sideways walk reads the light off the line itself.
                 runtime.log(
                     f"游戏日照设置无效（日出 {params.get('sunrise')!s}，日落 {params.get('sunset')!s}；"
                     "日落要晚于日出，白昼和夜晚都至少 6 小时），按游戏默认日出 07:00、日落 16:00 识别。"
                 )
-            line_detector = str(params.get("line_detector") or "cv").strip().lower()
+            line_detector = str(params.get("line_detector") or "ai").strip().lower()
             if line_detector not in ("cv", "ai"):
-                line_detector = "cv"
+                line_detector = "ai"
             line_kwargs = {
                 "sunrise_h": sunrise,
                 "sunset_h": sunset,
                 "line_detector": line_detector,
+                "line_walk": line_walk,
+                "tree_side": "right" if str(params.get("tree_side") or "").strip().lower() == "right" else "left",
             }
         pickup_hold_s = max(0.20, float(params.get("pickup_hold_s", DEFAULT_PICKUP_HOLD_S)))
         walk_step_s = max(0.08, float(params.get("walk_step_s", DEFAULT_WALK_STEP_S)))
         auto_eat = bool(params.get("auto_eat", True))
         align_camera = bool(params.get("align_camera", True))
         max_trees = max(0, int(params.get("max_trees", DEFAULT_MAX_TREES)))
-        max_grid_steps = max(10, int(params.get("max_grid_steps", DEFAULT_MAX_GRID_STEPS)))
+        max_steps_without_tree = _parse_max_steps_without_tree(params)
 
         adapter = runtime._foreground_input()
         vision = TreeChoppingVision(profile=display_profile(context))
@@ -2406,7 +2485,7 @@ class TreeChoppingAction(CustomAction):
             auto_eat=auto_eat,
             align_camera=align_camera,
             max_trees=max_trees,
-            max_grid_steps=max_grid_steps,
+            max_steps_without_tree=max_steps_without_tree,
             dialogue_detector=dialogue_detector,
             reconnect_guard=reconnect_guard,
             **line_kwargs,
@@ -2415,6 +2494,7 @@ class TreeChoppingAction(CustomAction):
 
         record_task_metrics(
             route_style=route_style,
+            line_walk=line_kwargs.get("line_walk"),
             trees_chopped=int(getattr(result, "trees_chopped", 0)),
             grid_steps=int(getattr(result, "grid_steps", 0)),
             eats=int(getattr(result, "food_eaten", 0)),

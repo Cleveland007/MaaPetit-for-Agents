@@ -272,6 +272,57 @@ class CatchOcrFilteringTests(unittest.TestCase):
         name = fv_mod.recognize_catch_info(rt, toast_frames=(dummy_frame,), live_fallback=False).name
         self.assertEqual(name, "红衫鱼")
 
+    def test_recognize_catch_info_ignores_coop_friend_toast_and_recovers_host_upper_slot(self) -> None:
+        # 1. OCR sub-line in bottom slot (co-op friend catch) must be rejected, while host's upper-slot fish succeeds.
+        dummy_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        rt = _FakeRuntime(
+            {
+                fv_mod.CATCH_TOAST_ROI: [
+                    _FakeHit(text="沙丁鱼", box=(70, 393, 62, 17), score=0.98),
+                    _FakeHit(text="FriendName", box=(70, 416, 88, 11), score=0.52),
+                ],
+                fv_mod.CATCH_TOAST_STACK_ROI: [
+                    _FakeHit(text="东星斑", box=(70, 345, 66, 20), score=0.97),
+                    _FakeHit(text="沙丁鱼", box=(70, 393, 62, 17), score=0.98),
+                    _FakeHit(text="FriendName", box=(70, 416, 88, 11), score=0.52),
+                ],
+            },
+        )
+        info = fv_mod.recognize_catch_info(rt, toast_frames=(dummy_frame,), live_fallback=False)
+        self.assertEqual(info.name, "东星斑")
+
+        # 2. Pixel-level friend toast frame must be skipped by _ReelToastBuffer and inspect_catch_toast_rarity.
+        import cv2
+
+        def _synth(badge_bgr: tuple[int, int, int], *, friend: bool) -> np.ndarray:
+            fr = np.full((720, 1280, 3), 180, dtype=np.uint8)
+            fr[388:434, 66:260] = (45, 45, 45)
+            if friend:
+                for r in range(394, 410, 2):
+                    fr[r, 72:160] = (244, 244, 244)
+                for r in range(418, 428, 2):
+                    fr[r, 72:148] = (168, 168, 168)
+            else:
+                for r in range(400, 422, 2):
+                    fr[r, 72:160] = (248, 248, 248)
+            cv2.circle(fr, (43, 411), 20, badge_bgr, -1)
+            cv2.circle(fr, (43, 411), 20, (250, 250, 250), 2)
+            cv2.circle(fr, (43, 411), 10, (20, 20, 20), 2)
+            cv2.line(fr, (35, 405), (51, 417), (255, 255, 255), 2)
+            cv2.line(fr, (51, 405), (35, 417), (255, 255, 255), 2)
+            return fr
+
+        friend_gold = _synth((60, 166, 207), friend=True)
+        host_purple = _synth((165, 133, 159), friend=False)
+        buf = fv_mod._ReelToastBuffer(0.0)
+        buf.observe(friend_gold, 1.0)
+        self.assertFalse(buf.detected)
+        buf.observe(host_purple, 1.2)
+        self.assertTrue(buf.detected)
+
+        rarity, _ = fv_mod.inspect_catch_toast_rarity((friend_gold, host_purple))
+        self.assertEqual(rarity, "purple")
+
     def test_extract_catch_info_descriptive_and_radiant_dialogues(self) -> None:
         # Real first-time dialogue mentioning a comparison fish ("鲷鱼") in its modifier.
         res1 = fv_mod.extract_catch_info(
@@ -608,6 +659,33 @@ class CatchOcrFilteringTests(unittest.TestCase):
 
 
 class FishingStatsLedgerTests(unittest.TestCase):
+    def test_tracker_persists_host_run_only_with_a_native_task_id(self) -> None:
+        cases = [
+            ('{"schema_version":1,"id":"run-a"}', 7, "run-a"),
+            ('{"schema_version":1,"id":"run-b"}', 7, "run-b"),
+            ('{"schema_version":1,"id":"run-a"}', None, None),
+            ('{"schema_version":2,"id":"run-a"}', 7, None),
+            ('malformed', 7, None),
+        ]
+        for plan, native_id, expected in cases:
+            with self.subTest(plan=plan, native_id=native_id), tempfile.TemporaryDirectory() as directory:
+                with patch.dict("os.environ", {"PI_MAAPETIT_RUN_PLAN": plan, "PI_MAAPETIT_FISHING_STATS": "1"}):
+                    tracker = fs_mod.FishingSessionTracker(
+                        "coastal", root=Path(directory),
+                        meta={"maa_task_id": native_id, "maa_run_id": "untrusted"},
+                    )
+                    tracker.sync(casts=1)
+                    self.assertTrue(tracker.flush(force=True))
+                    tracker.sync(meta={f"diagnostic_{i}": i for i in range(24)})
+                    self.assertTrue(tracker.finish(meta={
+                        " maa_task_id ": 99,
+                        "maa_run_id": "foreign-run",
+                    }))
+                ledger = json.loads(fs_mod.stats_path(Path(directory), "default").read_text(encoding="utf-8"))
+                [entry] = ledger["days"][tracker.day_key]["sessions"]
+                self.assertEqual(entry.get("meta", {}).get("maa_run_id"), expected)
+                self.assertEqual(entry.get("meta", {}).get("maa_task_id"), native_id)
+
     def test_live_upsert_and_totals_recomputation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1099,12 +1177,37 @@ class FishingStatsMultiAccountUidTests(unittest.TestCase):
             with self.subTest(texts=texts):
                 self.assertEqual(fs_mod.extract_uid_from_texts(texts), expected)
 
-        # When the entire `UID:` prefix is clipped, allow exact fallback only to a known local >=9-digit UID.
-        known = ("102337275",)
+        # Strict 9-digit UID validation: reject truncated <9-digit and trailing-noise >9-digit strings.
+        for bad_uid in ("", "12345", "123456", "12345678", "1234567890", "123456789012345", "12345678a", "１２３４５６７８９", None):
+            with self.subTest(bad_uid=bad_uid):
+                self.assertFalse(fs_mod.is_valid_game_uid(bad_uid))
+        self.assertTrue(fs_mod.is_valid_game_uid("102337275"))
+
+        for texts, expected in (
+            (["UID: 102337"], None),
+            (["UID: 10233727"], None),
+            (["UID: 1023372750"], None),
+            (["UID: 123456789012"], None),
+            (["ID: 1023372750"], None),
+            # Strict full-label mode (used by orchard ownership checks) preserves 6-15 digit support.
+        ):
+            with self.subTest(strict_reject=texts):
+                self.assertEqual(fs_mod.extract_uid_from_texts(texts), expected)
+        self.assertEqual(fs_mod.extract_uid_from_texts(["UID: 1234567890"], require_full_label=True), "1234567890")
+        self.assertIsNone(fs_mod.extract_uid_from_texts(["UID: 1234567890123456"], require_full_label=True))
+
+        # When the entire `UID:` prefix is clipped, allow exact fallback only to a known local 9-digit UID;
+        # labelled 6-8 digit prefixes repair uniquely against known 9-digit UIDs, while exact 9-digit
+        # joined labels win over prefix repair.
+        known = ("102337275", "102337", "1023372750")
         for texts, expected in (
             ([":102337275"], "102337275"),
             (["102337275"], "102337275"),
             (["0", "102337275"], "102337275"),
+            (["UID: 102337"], "102337275"),
+            (["UID: 102337", "999"], "102337999"),
+            (["UID: 1023372750"], None),
+            (["1023372750"], None),
             (["999999999"], None),
             (["10233727"], None),
         ):
@@ -1306,40 +1409,51 @@ class FishingStatsMultiAccountUidTests(unittest.TestCase):
             # Confirm a full 9-digit UID first.
             self.assertEqual(resolver.resolve("CN:102337275"), "CN:102337275")
 
-            # A single frame with a trailing OCR noise digit (10 digits, unknown) must NOT hijack.
+            # Trailing OCR noise (10 digits) must NEVER hijack or bind even across repeated frames,
+            # and also resets any pending switch candidate because it starts with the confirmed UID.
             self.assertEqual(resolver.resolve("CN:1023372750"), "CN:102337275")
-            # A truncated prefix of the current UID confirms we are still on the same account
-            # and clears pending switch hits so non-consecutive noise cannot accumulate.
-            self.assertEqual(resolver.resolve("CN:10233727"), "CN:102337275")
             self.assertEqual(resolver.resolve("CN:1023372750"), "CN:102337275")
-            # Reading the real 9-digit UID back also clears pending hits.
-            self.assertEqual(resolver.resolve("CN:102337275"), "CN:102337275")
             self.assertEqual(resolver.resolve("CN:1023372750"), "CN:102337275")
-            # Only two consecutive reads of the new 10-digit UID confirm a switch.
-            self.assertEqual(resolver.resolve("CN:1023372750"), "CN:1023372750")
 
-            # Non-consecutive unrelated UID separated by a truncated prefix does not switch.
+            # Non-consecutive unrelated 9-digit UID separated by a truncated prefix or trailing noise does not switch.
             other_res = fs_mod.ResidentAccountResolver(root=root)
             self.assertEqual(other_res.resolve("CN:102337275"), "CN:102337275")
             self.assertEqual(other_res.resolve("CN:200000002"), "CN:102337275")
             self.assertEqual(other_res.resolve("CN:102337"), "CN:102337275")
             self.assertEqual(other_res.resolve("CN:200000002"), "CN:102337275")
+            self.assertEqual(other_res.resolve("CN:1023372750"), "CN:102337275")
+            self.assertEqual(other_res.resolve("CN:200000002"), "CN:102337275")
             self.assertEqual(other_res.resolve("CN:200000002"), "CN:200000002")
 
-            # A short (<9-digit) confirmed UID still upgrades to its full UID in a single frame.
+            # Unrepaired <9-digit UIDs must NEVER bind even after repeated hits, until a real 9-digit UID appears.
             short_res = fs_mod.ResidentAccountResolver(root=root)
-            self.assertIsNone(short_res.resolve("CN:102337"))
-            self.assertIsNone(short_res.resolve("CN:102337"))
-            self.assertEqual(short_res.resolve("CN:102337"), "CN:102337")
+            for _ in range(5):
+                self.assertIsNone(short_res.resolve("CN:102337"))
+                self.assertIsNone(short_res.resolve("CN:1023372750"))
             self.assertEqual(short_res.resolve("CN:102337275"), "CN:102337275")
 
-            # A known longer UID already on disk still upgrades in a single frame.
-            known_long = root / "config" / "fishing_stats" / "CN" / "1023372750.json"
-            known_long.parent.mkdir(parents=True, exist_ok=True)
-            known_long.write_text("{}", encoding="utf-8")
+            # Malformed historical files on disk (<9 or >9 digits) are ignored by list_known_account_uids
+            # and never poison prefix repair or cold-start binding.
+            cn_dir = root / "config" / "fishing_stats" / "CN"
+            cn_dir.mkdir(parents=True, exist_ok=True)
+            (cn_dir / "102337275.json").write_text("{}", encoding="utf-8")
+            (cn_dir / "102337.json").write_text("{}", encoding="utf-8")
+            (cn_dir / "1023372750.json").write_text("{}", encoding="utf-8")
+            self.assertEqual(fs_mod.list_known_account_uids(root), ("102337275",))
+
             known_res = fs_mod.ResidentAccountResolver(root=root)
             known_res.confirmed_key = "CN:102337275"
-            self.assertEqual(known_res.resolve("CN:1023372750"), "CN:1023372750")
+            self.assertEqual(known_res.resolve("CN:1023372750"), "CN:102337275")
+
+            # When local 9-digit account(s) already exist, a single-frame 1-digit OCR substitution on cold start
+            # must NOT bind a ghost account; two consecutive hits confirm a genuine second account.
+            glitch_res = fs_mod.ResidentAccountResolver(root=root)
+            self.assertIsNone(glitch_res.resolve("CN:102837275"))
+            self.assertEqual(glitch_res.resolve("CN:102337275"), "CN:102337275")
+
+            second_acct_res = fs_mod.ResidentAccountResolver(root=root)
+            self.assertIsNone(second_acct_res.resolve("CN:200000002"))
+            self.assertEqual(second_acct_res.resolve("CN:200000002"), "CN:200000002")
 
             # Cold-start resolve() only scans the stats directory once.
             scan_calls = 0
@@ -1354,6 +1468,50 @@ class FishingStatsMultiAccountUidTests(unittest.TestCase):
                 cold_res = fs_mod.ResidentAccountResolver(root=root)
                 self.assertIsNone(cold_res.resolve("CN:999888"))
                 self.assertEqual(scan_calls, 1)
+
+    def test_multi_account_stats_disabled_forces_default_ledger_and_skips_uid_ocr(self) -> None:
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        ocr_calls = 0
+
+        class _CountingRuntime:
+            def capture(self):
+                return frame
+
+            def ocr(self, *, roi, frame=None):
+                nonlocal ocr_calls
+                del roi, frame
+                ocr_calls += 1
+                return [_FakeHit("UID: 102337275", (1120, 697, 130, 18), 0.99)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Default (missing config or omitted field) keeps multi-account stats enabled.
+            self.assertTrue(fs_mod.is_multi_account_stats_enabled(root))
+
+            cfg_path = root / "config" / "mxu-MaaPetit.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps({"settings": {"multiAccountStats": True}}), encoding="utf-8")
+            self.assertTrue(fs_mod.is_multi_account_stats_enabled(root))
+
+            cfg_path.write_text(json.dumps({"settings": {"multiAccountStats": False}}), encoding="utf-8")
+            self.assertFalse(fs_mod.is_multi_account_stats_enabled(root))
+
+            rt = _CountingRuntime()
+            tracker = fs_mod.FishingSessionTracker(
+                "coastal",
+                root=root,
+                min_flush_interval_s=0.0,
+                account_key="CN:102337275",
+            )
+            self.assertEqual(tracker.account_key, "default")
+            self.assertFalse(tracker.bind_account_key("CN:102337275"))
+            self.assertEqual(tracker.try_detect_account(rt, frame=frame), "default")
+            self.assertEqual(ocr_calls, 0)
+
+            tracker.record_catch("月亮鱼", casts=1)
+            tracker.finish(status="completed")
+            self.assertTrue(fs_mod.stats_path(root, "default").is_file())
+            self.assertFalse(fs_mod.stats_path(root, "CN:102337275").exists())
 
 
 class FishingStatsLegacyMigrationTests(unittest.TestCase):
@@ -1666,6 +1824,37 @@ class FishingStatsLegacyMigrationTests(unittest.TestCase):
 
 
 class StaleRunningSessionReconciliationTests(unittest.TestCase):
+    def test_new_host_session_interrupts_stale_unowned_assist(self) -> None:
+        stale = {"mode": "assist", "status": "running", "started_at": "2026-12-16T09:00:00+08:00"}
+        hosted = {
+            "session_id": "hosted", "mode": "coastal", "status": "running",
+            "started_at": "2026-12-16T10:00:00+08:00", "meta": {"maa_run_id": "run-a"},
+        }
+        days = {"2026-12-16": {"sessions": [stale, hosted]}}
+        self.assertEqual(
+            fs_mod._reconcile_running_sessions(days, active_session_key=("2026-12-16", "hosted")),
+            {"2026-12-16"},
+        )
+        self.assertEqual(stale["status"], "interrupted")
+        self.assertEqual(stale["ended_at"], stale["started_at"])
+        self.assertEqual(hosted["status"], "running")
+
+    def test_concurrent_run_flushes_keep_both_sessions_running(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for run in ("run-a", "run-b"):
+                plan = json.dumps({"schema_version": 1, "id": run})
+                with patch.dict("os.environ", {"PI_MAAPETIT_RUN_PLAN": plan, "PI_MAAPETIT_FISHING_STATS": "1"}):
+                    tracker = fs_mod.FishingSessionTracker("coastal", root=root, meta={"maa_task_id": 7})
+                    tracker.sync(casts=1)
+                    self.assertTrue(tracker.flush(force=True))
+            ledger = json.loads(fs_mod.stats_path(root, "default").read_text(encoding="utf-8"))
+            entries = [entry for day in ledger["days"].values() for entry in day["sessions"]]
+            self.assertEqual({entry["meta"]["maa_run_id"]: entry["status"] for entry in entries}, {
+                "run-a": "running",
+                "run-b": "running",
+            })
+
     def test_new_running_session_marks_same_day_stale_running_interrupted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2176,6 +2365,93 @@ class FishingStatsPollutedNewCatchesCleanupTests(unittest.TestCase):
 
 
 class FishingStatsGameDayRolloverTests(unittest.TestCase):
+    def test_a_failed_cross_day_close_keeps_the_old_slice_until_it_is_written(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        tz = timezone(timedelta(hours=8))
+        clock = _FakeClock()
+        clock.now = 0.0
+        # 05:59:40 on game day 2026-12-14 (06:00 reset).
+        current_dt = [datetime(2026, 12, 15, 5, 59, 40, tzinfo=tz)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(fs_mod.FishingSessionTracker, "_now_dt", lambda _self: current_dt[0]):
+                tracker = fs_mod.FishingSessionTracker(
+                    "coastal",
+                    root=root,
+                    min_flush_interval_s=0.0,
+                    clock=clock.monotonic,
+                    account_key="CN:123456789",
+                )
+                tracker.sync(casts=10, catches=8, fish={"沙丁鱼": 8})
+                self.assertTrue(tracker.flush(force=True))
+                old_day, old_session = tracker.day_key, tracker.session_id
+
+                # Cross 06:00 while the disk write fails twice in a row.
+                clock.now = 30.0
+                current_dt[0] = datetime(2026, 12, 15, 6, 0, 10, tzinfo=tz)
+                with patch.object(fs_mod, "try_upsert_fishing_session", return_value=False):
+                    self.assertFalse(tracker.flush(force=True))
+                    self.assertFalse(tracker.flush(force=True))
+
+                self.assertEqual(tracker.day_key, old_day)
+                self.assertEqual(tracker.session_id, old_session)
+                doc = json.loads(fs_mod.stats_path(root, "CN:123456789").read_text(encoding="utf-8"))
+                self.assertNotIn("06", doc["days"][old_day].get("hourly", {}))
+                self.assertEqual(doc["days"][old_day]["sessions"][0]["status"], "running")
+
+                # The next flush writes the old day first without double-counting pre-06:00 seconds,
+                # and only then rotates to the new game day.
+                tracker.flush(force=True)
+                self.assertNotEqual(tracker.day_key, old_day)
+                doc = json.loads(fs_mod.stats_path(root, "CN:123456789").read_text(encoding="utf-8"))
+                self.assertEqual(doc["days"][old_day]["sessions"][0]["status"], "completed")
+                self.assertEqual(doc["days"][old_day]["sessions"][0]["stop_reason"], "跨日切换")
+                self.assertEqual(doc["days"][old_day]["sessions"][0]["duration_secs"], 20)
+                self.assertEqual(doc["days"][old_day]["hourly"]["05"]["active_secs"], 20)
+                self.assertNotIn("06", doc["days"][old_day].get("hourly", {}))
+
+    def test_failed_cross_day_close_blocks_finish_and_hourly_leak(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        tz = timezone(timedelta(hours=8))
+        clock = _FakeClock()
+        clock.now = 0.0
+        current_dt = [datetime(2026, 12, 15, 5, 59, 40, tzinfo=tz)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(fs_mod.FishingSessionTracker, "_now_dt", lambda _self: current_dt[0]):
+                tracker = fs_mod.FishingSessionTracker(
+                    "coastal",
+                    root=root,
+                    min_flush_interval_s=0.0,
+                    clock=clock.monotonic,
+                    account_key="CN:123456789",
+                )
+                tracker.sync(casts=10, catches=8, fish={"沙丁鱼": 8})
+                self.assertTrue(tracker.flush(force=True))
+                old_day = tracker.day_key
+
+                clock.now = 30.0
+                current_dt[0] = datetime(2026, 12, 15, 6, 0, 10, tzinfo=tz)
+                with patch.object(fs_mod, "try_upsert_fishing_session", return_value=False):
+                    tracker.note_last_catch("金枪鱼", rarity="gold")
+                    self.assertEqual(tracker._hourly_active_secs, {})
+                    self.assertFalse(
+                        tracker.finish(
+                            status="completed",
+                            casts=11,
+                            catches=9,
+                            fish={"沙丁鱼": 8, "金枪鱼": 1},
+                        )
+                    )
+
+                doc = json.loads(fs_mod.stats_path(root, "CN:123456789").read_text(encoding="utf-8"))
+                self.assertEqual(doc["days"][old_day]["summary"]["catches"], 8)
+                self.assertNotIn("06", doc["days"][old_day].get("hourly", {}))
+
     def test_coastal_sync_rolls_over_at_0600_without_duplicating_catches(self) -> None:
         from datetime import datetime, timedelta, timezone
 
@@ -2218,7 +2494,7 @@ class FishingStatsGameDayRolloverTests(unittest.TestCase):
                 current_dt[0] = datetime(2026, 12, 15, 6, 0, 10, tzinfo=tz)
                 tracker.note_catch_rarity("彩虹仙女龙鱼", "gold")
                 tracker.note_catch_radiant("彩虹仙女龙鱼")
-                tracker.new_catches += 1
+                tracker.note_new_catch()
                 tracker.note_last_catch("彩虹仙女龙鱼", rarity="gold", is_radiant=True, cast_no=501)
                 tracker.sync(
                     casts=501,
@@ -2425,6 +2701,72 @@ class FishingStatsGameDayRolloverTests(unittest.TestCase):
             self.assertEqual(doc["days"]["2026-12-14"]["summary"]["radiant_catches"], 1)
             self.assertEqual(doc["days"]["2026-12-14"]["summary"]["new_catches"], 1)
             self.assertEqual(doc["days"]["2026-12-15"]["summary"]["catches"], 2)
+
+
+class FishingSessionAppVersionTests(unittest.TestCase):
+    def test_tracker_records_normalized_app_version_from_env_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.dict("os.environ", {"PI_MAAPETIT_APP_VERSION": " v0.2.6-beta.8 ", "PI_MAAPETIT_FISHING_STATS": "1"}):
+                tracker = fs_mod.FishingSessionTracker("coastal", root=root, min_flush_interval_s=0.0)
+                tracker.record_catch("沙丁鱼", casts=1)
+                self.assertTrue(tracker.finish(status="completed", casts=1, catches=1))
+
+            doc = json.loads(fs_mod.stats_path(root).read_text(encoding="utf-8"))
+            day_doc = next(iter(doc["days"].values()))
+            self.assertEqual(day_doc["sessions"][0]["app_version"], "0.2.6-beta.8")
+
+        # Without env var, falls back to interface.json version even if an earlier call saw a missing ROOT.
+        import os
+
+        with tempfile.TemporaryDirectory() as missing_root, tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_without = {k: v for k, v in os.environ.items() if k != "PI_MAAPETIT_APP_VERSION"}
+            env_without["PI_MAAPETIT_FISHING_STATS"] = "1"
+            with patch.dict("os.environ", env_without, clear=True):
+                with patch.object(fs_mod, "ROOT", Path(missing_root)):
+                    self.assertIsNone(fs_mod.resolve_session_app_version())
+                tracker2 = fs_mod.FishingSessionTracker("bazaar_bridge", root=root, min_flush_interval_s=0.0)
+                tracker2.record_catch("虹鳟", casts=1)
+                self.assertTrue(tracker2.finish(status="completed", casts=1, catches=1))
+
+            doc2 = json.loads(fs_mod.stats_path(root).read_text(encoding="utf-8"))
+            day_doc2 = next(iter(doc2["days"].values()))
+            interface_ver = json.loads((fs_mod.ROOT / "interface.json").read_text(encoding="utf-8"))["version"]
+            self.assertEqual(day_doc2["sessions"][0]["app_version"], interface_ver)
+
+    def test_historical_app_version_is_preserved_across_new_sessions_and_upserts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.dict("os.environ", {"PI_MAAPETIT_APP_VERSION": "0.2.6-beta.6", "PI_MAAPETIT_FISHING_STATS": "1"}):
+                t1 = fs_mod.FishingSessionTracker("coastal", root=root, min_flush_interval_s=0.0)
+                t1.record_catch("沙丁鱼", casts=2)
+                self.assertTrue(t1.finish(status="completed", casts=2, catches=1))
+
+            with patch.dict("os.environ", {"PI_MAAPETIT_APP_VERSION": "0.2.6-beta.8", "PI_MAAPETIT_FISHING_STATS": "1"}):
+                t2 = fs_mod.FishingSessionTracker("coastal", root=root, min_flush_interval_s=0.0)
+                t2.record_catch("青衣鱼", casts=1)
+                self.assertTrue(t2.finish(status="completed", casts=1, catches=1))
+
+            # Updating t1 without app_version must preserve its historical "0.2.6-beta.6" tag.
+            self.assertTrue(
+                fs_mod.upsert_fishing_session(
+                    session_id=t1.session_id,
+                    mode="coastal",
+                    started_at=t1.started_at,
+                    day_key=t1.day_key,
+                    casts=2,
+                    catches=1,
+                    duration_secs=60,
+                    status="completed",
+                    fish={"沙丁鱼": 1},
+                    root=root,
+                )
+            )
+
+            doc = json.loads(fs_mod.stats_path(root).read_text(encoding="utf-8"))
+            sessions = doc["days"][t1.day_key]["sessions"]
+            self.assertEqual([s.get("app_version") for s in sessions], ["0.2.6-beta.6", "0.2.6-beta.8"])
 
 
 if __name__ == "__main__":

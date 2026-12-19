@@ -411,7 +411,7 @@
           "label": "$option.AutoCook_Recipe.input.recipe.label",
           "description": "$option.AutoCook_Recipe.input.recipe.description",
           "default": "",
-          "placeholder": "时鱼汤 / 鱼汤（留空使用当前已选菜谱）",
+          "placeholder": "$option.AutoCook_Recipe.input.recipe.placeholder",
           "pipeline_type": "string"
         }
       ],
@@ -806,7 +806,7 @@
           "label": "$option.PortableAppliance_CustomName.input.custom_name.label",
           "description": "$option.PortableAppliance_CustomName.input.custom_name.description",
           "default": "",
-          "placeholder": "烹饪台 / 煮锅 / 烤箱 / 榨汁机",
+          "placeholder": "$option.PortableAppliance_CustomName.input.custom_name.placeholder",
           "pipeline_type": "string"
         }
       ],

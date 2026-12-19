@@ -18,6 +18,7 @@ import math
 import cv2
 import numpy as np
 
+from maapetit.agent.adaptive_flick import bank_offset
 from maapetit.agent.coastal_ai import get_fish_detector
 from maapetit.agent.coastal_vision import (
     PLAYER_SCREEN_CENTER,
@@ -39,9 +40,15 @@ INLAND_SIDE_READY_MIN_Y: float = 275.0
 INLAND_SIDE_READY_MAX_DIST_PX: float = 395.0
 INLAND_LOWER_READY_MIN_Y: float = 430.0
 INLAND_LOWER_READY_MAX_DIST_PX: float = 520.0
+INLAND_CORNER_TURN_MIN_DEG: float = 22.0
+INLAND_CORNER_READY_MIN_Y: float = 135.0
+INLAND_CORNER_READY_MAX_DIST_PX: float = 465.0
+INLAND_CORNER_READY_MIN_SIDE_PX: float = 90.0
+INLAND_AT_SHORE_READY_MIN_Y: float = 185.0
+INLAND_AT_SHORE_READY_MAX_DIST_PX: float = 385.0
 INLAND_BOTTOM_FIRST_Y_WEIGHT: float = 1.5
 
-INLAND_AI_CONF_FISH: float = 0.30
+INLAND_AI_CONF_FISH: float = 0.35
 INLAND_AI_CONF_GOLD: float = 0.36
 INLAND_AI_ESCAPE_CONF_FISH: float = 0.22
 INLAND_WATER_MAX_DIST_PX: float = 28.0
@@ -289,6 +296,7 @@ def is_fish_separated_by_land_barrier(
     water_mask: Frame | None,
     *,
     player_xy: tuple[float, float] = (float(PLAYER_TILE_CENTER_XY[0]), float(PLAYER_TILE_CENTER_XY[1])),
+    bank_aware: bool = False,
 ) -> bool:
     """Return True when a grass bridge or wide land peninsula separates the player from `fish`'s pond.
 
@@ -349,6 +357,16 @@ def is_fish_separated_by_land_barrier(
     # 2. Detect wide land peninsula separating player from the next pond ahead.
     first_w_idx = next((idx for idx, v in enumerate(samples) if v), None)
     if first_w_idx is None:
+        # The ray ends at 96% of the distance. A close fish touching a sloping
+        # bank can have no wet samples, even when its center is in this pond.
+        # Never bypass a water/land/water crossing or the wide peninsula limit.
+        if bank_aware and total_dist <= INLAND_LAND_BARRIER_MAX_SPAN_PX:
+            offset = bank_offset(water_mask, fx, fy)
+            if offset is not None:
+                dx, dy = offset
+                ix, iy = round(fx * w / 1280), round(fy * h / 720)
+                if water_mask[iy, ix] > 0 and (fx - px) * dx + (fy - py) * dy > 0:
+                    return False
         return True
     first_t = 0.06 + (0.90 * first_w_idx / max(1, _BARRIER_RAY_SAMPLES - 1))
     land_span_px = first_t * total_dist
@@ -357,15 +375,39 @@ def is_fish_separated_by_land_barrier(
     return False
 
 
-def is_ready_to_cast_inland(fish: FishShadow, *, water_mask: Frame | None = None) -> bool:
-    """Return True when the fish is inside the asymmetric cast band (tight upper for sunken ponds, unclipped lower)."""
-    if is_fish_separated_by_land_barrier(fish, water_mask):
+def is_ready_to_cast_inland(
+    fish: FishShadow,
+    *,
+    water_mask: Frame | None = None,
+    corner_turn_deg: float = 0.0,
+    approach_shore: bool = False,
+    at_shore: bool = False,
+    bank_aware: bool = False,
+) -> bool:
+    """Return True when the fish is inside the asymmetric cast band (or about to be left behind by a corner turn)."""
+    if is_fish_separated_by_land_barrier(fish, water_mask, bank_aware=bank_aware):
         return False
     if fish.cy >= INLAND_READY_MIN_Y and fish.dist_to_player <= INLAND_READY_MAX_DIST_PX:
         return True
     if fish.cy >= INLAND_SIDE_READY_MIN_Y and fish.dist_to_player <= INLAND_SIDE_READY_MAX_DIST_PX:
         return True
-    return fish.cy >= INLAND_LOWER_READY_MIN_Y and fish.dist_to_player <= INLAND_LOWER_READY_MAX_DIST_PX
+    if fish.cy >= INLAND_LOWER_READY_MIN_Y and fish.dist_to_player <= INLAND_LOWER_READY_MAX_DIST_PX:
+        return True
+    if at_shore and fish.cy >= INLAND_AT_SHORE_READY_MIN_Y and fish.dist_to_player <= INLAND_AT_SHORE_READY_MAX_DIST_PX:
+        return True
+    # Outside-corner rescue: when the route ahead turns away from a visible adjacent-pond fish,
+    # rotating the camera first swings the fish off the bottom-side edge forever. Catch it before turning.
+    if (
+        approach_shore
+        and water_mask is not None
+        and abs(corner_turn_deg) >= INLAND_CORNER_TURN_MIN_DEG
+        and fish.cy >= INLAND_CORNER_READY_MIN_Y
+        and fish.dist_to_player <= INLAND_CORNER_READY_MAX_DIST_PX
+    ):
+        dx = float(fish.cx) - float(PLAYER_SCREEN_CENTER[0])
+        if abs(dx) >= INLAND_CORNER_READY_MIN_SIDE_PX and dx * float(corner_turn_deg) < 0.0:
+            return True
+    return False
 
 
 def inland_cancel_cooldown_s(cancel_reason: str | None) -> float:
@@ -517,7 +559,35 @@ def detect_inland_bobber_ripple(
     v = hsv[:, :, 2]
     white = (s <= _RIPPLE_WHITE_S_MAX) & (v >= _RIPPLE_WHITE_V_MIN) & annulus
     count = int(np.count_nonzero(white))
-    return _RIPPLE_MIN_RATIO <= count / total < 0.75
+    ratio = count / total
+    if ratio >= 0.75:
+        return False
+    if ratio >= _RIPPLE_MIN_RATIO:
+        return True
+
+    # Contact produces narrow cyan arcs, often above the red cap. Count angular
+    # coverage rather than fill, so a bright fishing line cannot qualify alone.
+    blue = (hsv[:, :, 0] >= 86) & (hsv[:, :, 0] <= 116) & (s >= 42) & (v >= 145)
+    if np.count_nonzero(blue & wm_roi) < 12:
+        return False
+    local = cv2.blur(v, (9, 9))
+    bright = blue & wm_roi & (cv2.subtract(v, local) >= 18)
+    row, col = np.nonzero(bright)
+    if len(row) < max(14, round(30 * scale)):
+        return False
+    dx = (col + x0 - cx) / scale
+    for offset in (0, 7, 14, 21):
+        dy = (row + y0 - cy) / scale + offset
+        # Foreshortened rings project as ellipses on the water plane.
+        radius = np.hypot(dx, dy * 1.35)
+        sectors = np.floor(np.arctan2(dy * 1.35, dx) * (6 / math.pi)).astype(int) % 12
+        for inner in (7, 12, 17, 22, 27, 32):
+            band = (radius >= inner) & (radius < inner + 10)
+            bins = np.bincount(sectors[band], minlength=12)
+            if np.count_nonzero(bins >= max(2, round(3 * scale))) >= 7:
+                return True
+    return False
+
 
 def shift_skip_zones(
     zones: list[SkipZone],

@@ -1,3 +1,4 @@
+import type { ChannelDeliveryResult } from '@/types/notificationDelivery';
 import type {
   ProjectInterface,
   Instance,
@@ -10,6 +11,8 @@ import type {
   WindowSize,
   WindowPosition,
   UpdateChannel,
+  AggregatorSource,
+  GameServer,
   MirrorChyanSettings,
   ProxySettings,
   RecentlyClosedInstance,
@@ -166,23 +169,8 @@ export interface GlobalHotkeyError {
   message: string;
 }
 
-export type DeliveryStatus = 'accepted' | 'failed' | 'partial' | 'unknown' | 'not_attempted';
-export type DeliveryPhase = 'validation' | 'token' | 'connect' | 'send' | 'response' | 'finished';
-export type SegmentState = 'not_started' | 'in_flight' | 'accepted' | 'rejected' | 'unknown';
+export type { ChannelDeliveryResult, DeliveryStatus, DeliveryPhase, SegmentState } from '@/types/notificationDelivery';
 export type DeliverySource = 'run' | 'test' | 'radiant';
-
-export interface ChannelDeliveryResult {
-  id: string;
-  type: string;
-  success: boolean;
-  error: string | null;
-  status: DeliveryStatus;
-  phase: DeliveryPhase | null;
-  acceptedSegments: number;
-  totalSegments: number | null;
-  currentSegment: { index: number | null; state: SegmentState };
-  safeErrorCode: string | null;
-}
 
 export interface DeliveryHistory {
   generation: number;
@@ -215,6 +203,11 @@ export interface AppState {
   /** 界面轻动效；系统的减少动态效果设置始终优先 */
   interfaceMotionEnabled: boolean;
   setInterfaceMotionEnabled: (enabled: boolean) => void;
+  /** 社区市场（聚合站）数据源 */
+  aggregatorSource: AggregatorSource;
+  setAggregatorSource: (source: AggregatorSource) => void;
+  gameServer: GameServer | undefined;
+  setGameServer: (server: GameServer) => void;
   /** 每个实例最多保留的日志条数（超出自动丢弃最旧的） */
   maxLogsPerInstance: number;
   autoClearLogsOnLaunch: boolean;
@@ -561,6 +554,10 @@ export interface AppState {
   // 没有任务时断开游戏窗口（一直捕获画面会让游戏在显示鼠标的界面掉帧），开始任务时再连接
   releaseWindowWhenIdle: boolean;
   setReleaseWindowWhenIdle: (enabled: boolean) => void;
+
+  // 多账号统计隔离（默认开启；关闭后钓鱼与收获统计统一记录到默认记录，不再识别 UID）
+  multiAccountStats: boolean;
+  setMultiAccountStats: (enabled: boolean) => void;
 
   // Windows HDR 画面兼容设置（自动 / 强制 FP16 / 关闭 + 50-150% 亮度补偿）
   hdrCaptureMode: 'auto' | 'force' | 'off';

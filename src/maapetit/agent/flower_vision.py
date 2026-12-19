@@ -12,6 +12,7 @@ from maapetit.paths import app_root
 DATA = app_root() / "resource" / "data"
 HEADER_BOTTOM = 70
 BOTTOM_SHADE_Y = 600  # Inventory gradient in the normalized 720p drag view.
+MIN_GRID_JUNCTIONS = 9
 Point = tuple[int, int]
 
 
@@ -25,33 +26,54 @@ class Grid:
     center: Point
     right: tuple[float, float]
     down: tuple[float, float]
+    perspective: float = 0.0
 
     def point(self, col: int, row: int) -> Point:
-        return (round(self.center[0] + self.right[0]*col + self.down[0]*row),
-                round(self.center[1] + self.right[1]*col + self.down[1]*row))
+        scale = 1 / (1 - self.perspective*row)
+        return (round(self.center[0] + (self.right[0]*col + self.down[0]*row)*scale),
+                round(self.center[1] + (self.right[1]*col + self.down[1]*row)*scale))
 
     @property
     def pitch(self) -> float:
         return float(np.hypot(*self.right))
 
 
-def _intersections(red):
+def _intersections(area):
+    # White lines brighten all channels. The weakest channel preserves their
+    # contrast on warm soil as well as grass and suppresses colored overlays.
+    b, g, r = cv2.split(area)[:3]
+    white = cv2.min(cv2.min(b, g), r)
     # Only coarse lines meet in a filled diamond. Thin half-grid lines lack this junction.
     y, x = np.abs(np.indices((15, 15)) - 7)
     cross = (((x+y <= 5) | (x <= 1) | (y <= 1)) * 255).astype(np.uint8)
-    score = cv2.matchTemplate(red, cross, cv2.TM_CCOEFF_NORMED)
+    score = cv2.matchTemplate(white, cross, cv2.TM_CCOEFF_NORMED)
     peaks = (score > .62) & (score == cv2.dilate(score, np.ones((13, 13), np.uint8)))
-    peaks &= red[7:-7, 7:-7] > 68
+    peaks &= white[7:-7, 7:-7] > 68
     row, col = np.nonzero(peaks)
-    windows = np.lib.stride_tricks.sliding_window_view(red, (9, 9))[row+3, col+3].astype(np.int16)
-    filled = (windows > windows.min(axis=(1, 2), keepdims=True)+38).sum(axis=(1, 2))
-    return np.column_stack((col, row))[filled >= 49] + 7
+    patches = np.lib.stride_tricks.sliding_window_view(white, (15, 15))[row, col].astype(np.int16)
+    # White junctions on pale paving have little contrast in all three channels.
+    # Keep the original cutoff on darker ground and still require a filled diamond.
+    background = patches[:, 3:-3, 3:-3].min(axis=(1, 2), keepdims=True)
+    pale = background >= 120
+    lit = patches > background + np.where(pale, 20, 38)
+    bright = lit[:, 3:-3, 3:-3]
+    filled = bright.sum(axis=(1, 2))
+    # A boundary can brighten a whole row without defining a grid. Always
+    # include the smaller solid diamonds visible at full zoom-out.
+    core = bright[:, 2:7, 2:7].sum(axis=(1, 2))
+    keep = (filled >= 49) | ((filled >= 32) & (core >= 22))
+    # A thick crossing can fill the core too. Outside the diamond the four
+    # arms should narrow to the template's three-pixel line width or less.
+    arms = lit[:, [1, -2], 3:-3].sum(axis=(1, 2)) + lit[:, 3:-3, [1, -2]].sum(axis=(1, 2))
+    keep &= ~pale.ravel() | (arms <= 4*3)
+    return np.column_stack((col, row))[keep] + 7
 
 
-def _step(deltas, axis):
+def _step(deltas, axis, scale):
     along, across = deltas[:, :, axis], deltas[:, :, 1-axis]
     lengths = np.hypot(along, across)
-    ok = (along > 0) & (abs(across) < along*.74) & (lengths > 38) & (lengths < 91)
+    # The far edge of a zoomed-out 1080p map has 37–38 px between coarse rows.
+    ok = (along > 0) & (abs(across) < along*.74) & (lengths > 36*scale) & (lengths < 91)
     nearest = np.argmin(np.where(ok, lengths, np.inf), axis=1)
     vectors = deltas[np.arange(len(deltas)), nearest][ok.any(axis=1)]
     if len(vectors) < 4:
@@ -66,11 +88,11 @@ def grid_near(frame, cursor: Point, vertical_scale=1.0, horizontal_scale=1.0) ->
     area = frame[top:min(y+211, frame.shape[0]), left:x+211]
     if min(area.shape[:2]) < 50:
         return None
-    points = _intersections(area[:, :, 2]) + [left, top]
-    if not 9 <= len(points) <= 150:
+    points = _intersections(area) + [left, top]
+    if not MIN_GRID_JUNCTIONS <= len(points) <= 150:
         return None
     deltas = points[None, :, :] - points[:, None, :]
-    right, down = _step(deltas, 0), _step(deltas, 1)
+    right, down = _step(deltas, 0, horizontal_scale), _step(deltas, 1, vertical_scale)
     if right is None or down is None:
         return None
     basis = np.array([right, down], dtype=float)
@@ -80,7 +102,7 @@ def grid_near(frame, cursor: Point, vertical_scale=1.0, horizontal_scale=1.0) ->
     matches = np.linalg.norm(steps @ basis - deltas, axis=2) < 5
     anchor = matches.sum(axis=1).argmax()
     offsets, keep = steps[anchor], matches[anchor]
-    if keep.sum() < 9:
+    if keep.sum() < MIN_GRID_JUNCTIONS:
         return None
     fit, _, rank, _ = np.linalg.lstsq(np.column_stack((offsets[keep], np.ones(keep.sum()))),
                                      points[keep], rcond=None)
@@ -94,10 +116,18 @@ def grid_near(frame, cursor: Point, vertical_scale=1.0, horizontal_scale=1.0) ->
     # At a junction all four neighboring centers are valid lattice anchors.
     # Landing on a particular tile is checked separately by its preview box.
     offset = (cursor-fit[2]) @ np.linalg.inv(basis)
-    center = (np.floor(offset)+.5) @ basis + fit[2]
+    tile = np.floor(offset)+.5
+    center = tile @ basis + fit[2]
+    # Even the overhead view foreshortens distant rows. Estimate the vertical
+    # perspective from the same inliers; small local patches still use the affine fit.
+    perspective = 0.
+    if np.ptp(offsets[keep, 1]) >= 4:
+        warp, _ = cv2.findHomography(offsets[keep] - tile, points[keep])
+        if warp is not None and 0 < -warp[2, 1] < .01:
+            perspective = float(-warp[2, 1])
     return Grid((round(float(center[0])), round(float(center[1]))),
                 (float(basis[0, 0]), float(basis[0, 1])),
-                (float(basis[1, 0]), float(basis[1, 1])))
+                (float(basis[1, 0]), float(basis[1, 1])), perspective)
 
 
 def camera_moved(before, current) -> bool:
@@ -120,15 +150,25 @@ def camera_moved(before, current) -> bool:
     return len(shifts) >= 3 and bool(np.abs(np.median(shifts, axis=0)).max() >= 4)
 
 
-def _preview_span(mask, width: float, height: float, left: int, top: int) -> Point | None:
+def _preview_span(mask, width: float, height: float, left: int, top: int, *,
+                  require_outline=False) -> Point | None:
     # Require both pairs of opposing edges to span a full coarse square.
-    center: list[int] = []
-    for axis, length, span, origin in ((0, width, height, left), (1, height, width, top)):
+    bounds: list[tuple[int, int]] = []
+    for axis, length, span in ((0, width, height), (1, height, width)):
         edges = np.flatnonzero(mask.sum(axis=axis) >= .42*span)
         if len(edges) < 2 or not .82*length <= edges[-1]-edges[0] <= 1.12*length:
             return None
-        center.append(origin + int((edges[0]+edges[-1]+1)//2))
-    return center[0], center[1]
+        bounds.append((int(edges[0]), int(edges[-1])))
+    (x0, x1), (y0, y1) = bounds
+    if require_outline:
+        # The relaxed green mask can also match foliage. Require a hollow
+        # square with at least one edge's worth of pixels in each corner.
+        tile = mask[y0:y1+1, x0:x1+1]
+        size = round(min(tile.shape)/8)
+        ends = (slice(size), slice(-size, None))
+        if tile.mean() > .5 or any(tile[y, x].sum() < size for x in ends for y in ends):
+            return None
+    return left+(x0+x1+1)//2, top+(y0+y1+1)//2
 
 
 def _edge_preview(mask, grid: Grid, left: int, top: int) -> bool:
@@ -175,8 +215,19 @@ def preview_center(frame, expected: Point, grid: Grid, *, blocked=False) -> Poin
         # The bottom is shaded and the outline can blend with yellow ground markings.
         # The inventory gradient remains at the bottom even with the bar hidden.
         green = (10*b <= 3*g) & (r <= g) & (5*r >= 2*g)
-        mask = green & (g >= (104 if at_bottom else 128))
+        mask = green & (g >= 128)
     center = None if blocked and mask.sum() < .4*width*height else _preview_span(mask, width, height, left, top)
+    if center is None and at_bottom and not blocked:
+        # Only relax the threshold if the bright outline is incomplete. Otherwise
+        # shaded grass around a small preview can merge into the square.
+        center = _preview_span(green & (g >= 104), width, height, left, top)
+    if center is None and not blocked:
+        # Pale ground shows through the translucent outline, raising its blue
+        # component. Only accept a full green outline against a neutral background.
+        pale = (b >= 96) & (abs(g-b) <= 24) & (abs(r-b) <= 24)
+        if pale.mean() >= .35:
+            outline = (g >= 128) & (20*b <= 9*g) & (g-r >= 35) & (5*r >= 2*g)
+            center = _preview_span(outline, width, height, left, top, require_outline=True)
     # A yellow patch above the top row can pull the measured outline up
     # even when its overall span looks plausible. Recheck on the local grid.
     if center and not (y < 100 and abs(center[1]-y) > .20*height):
@@ -238,8 +289,8 @@ class FlowerVision:
 
     def button(self, frame, name: str) -> Point | None:
         # The construction HUD follows the screen edges, independently of map scale.
-        if name in ("brush", "moon"):
-            # The two unselected toolbar icons are full color and change slots on selection.
+        if name in ("brush", "moon", "items"):
+            # Toolbar icons are full color and change slots when the category or tool changes.
             return self._match(frame[:110, :275], name)
         x1, y1, x2, y2 = {
             "plant": (410, 472, 1100, 590), "flower": (25, 536, 495, 610),
@@ -305,18 +356,47 @@ class FlowerVision:
         bars = [(x, x+w) for x, _, w, h in _rects(mask) if w > 60 and 5 <= h <= 15]
         return max(bars, key=lambda bar: bar[1]-bar[0], default=None)
 
-    def card_boxes(self, frame) -> list[tuple[int, int, int, int]]:
+    def card_shift(self, before, after, direction: int, advance: int, thumb_width: int) -> int | None:
+        """Measure the displacement of an identified stack shared by the two pages."""
+        # The thumb spans the visible fraction of the inventory. Its track has
+        # a 35 px inset on each side. Allow less than half a card for rounding.
+        expected = advance * (1280 - 70*self.sx) / thumb_width
+        edge = sorted(self.card_boxes(before), reverse=direction > 0)
+        current = self.card_boxes(after)
+        for source in edge[:3]:
+            center = source[0] + source[2]//2
+            for target in current:
+                shift = (center - (target[0] + target[2]//2))*direction
+                if abs(shift-expected) >= source[2]/2:
+                    continue
+                # Even different buds can have nearly identical silhouettes.
+                # The atlas index identifies both flower color and growth stage.
+                icon = self._identify(self._card_tile(before, source))
+                if icon is not None and icon == self._identify(self._card_tile(after, target)):
+                    return shift
+        return None
+
+    def card_boxes(self, frame, *, highlighted=False) -> list[tuple[int, int, int, int]]:
         """Full cards only, including flowers whose name or count is unreadable."""
-        mask = _mask(frame[594:], (64, 73, 80), (86, 94, 102))
+        bounds = ((84, 95, 99), (105, 118, 129)) if highlighted else ((64, 73, 80), (86, 94, 102))
+        mask = _mask(frame[594:], *bounds)
+        # A thin horizontal toolbar edge can join adjacent cards after resizing.
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 1), np.uint8))
         return [(x, y+594, w, h) for x, y, w, h in _rects(mask)
                 if 75*self.sx <= w <= 83*self.sx and 76*self.sy <= h <= 84*self.sy]
 
+    @staticmethod
+    def _card_tile(frame, box):
+        x, y, w, h = box
+        return cv2.resize(frame[y:y+h, x:x+w], (80, 80), interpolation=cv2.INTER_LINEAR)
+
     def stacks(self, frame) -> list[Stack]:
         result = []
-        for x, y, w, h in self.card_boxes(frame):
-            tile = cv2.resize(frame[y:y+h, x:x+w], (80, 80), interpolation=cv2.INTER_LINEAR)
+        for box in self.card_boxes(frame):
+            tile = self._card_tile(frame, box)
             match = self._identify(tile)
             if match is not None:
+                x, y, w, h = box
                 result.append(Stack(self.names[match//2], match % 2 == 0,
                                     self._count(tile), (x+w//2, y+h//2)))
         return result

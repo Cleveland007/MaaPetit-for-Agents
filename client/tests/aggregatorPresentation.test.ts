@@ -6,9 +6,20 @@ import AggregatorPage from '../src/components/AggregatorPage';
 import { aggregatorWindowKey } from '../src/services/aggregatorService';
 import { getItemDisplayPrice } from '../src/components/aggregator/aggregatorUtils';
 import { mergeVegetablePlayers } from '../src/services/aggregatorService';
-import type { AggregatorItem } from '../src/types/aggregator';
+import type { AggregatorItem } from '../src/market/contract';
 
-const fixture = vi.hoisted(() => ({ channel: 'shop', view: 'card', reset: false, response: null as unknown, owners: {} as Record<string, string>, now: Date.parse('2026-12-08T12:00:00+08:00') }));
+const fixture = vi.hoisted(() => ({ channel: 'shop', view: 'card', source: 'cn', reset: false, response: null as unknown, owners: {} as Record<string, string>, now: Date.parse('2026-12-08T12:00:00+08:00') }));
+vi.mock('../src/stores/appStore', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/stores/appStore')>();
+  const mockStore = Object.assign(
+    (selector?: (state: Record<string, unknown>) => unknown) => {
+      const state = { ...actual.useAppStore.getState(), aggregatorSource: fixture.source };
+      return selector ? selector(state) : state;
+    },
+    actual.useAppStore,
+  );
+  return { ...actual, useAppStore: mockStore };
+});
 vi.mock('react', async importOriginal => {
   const actual = await importOriginal<typeof import('react')>();
   return { ...actual, useState: (initial: unknown) => {
@@ -32,7 +43,7 @@ vi.mock('../src/components/aggregator/aggregatorUtils', async importOriginal => 
 function response(endpoint: string, items: AggregatorItem[]) {
   return { endpoint, windowKey: aggregatorWindowKey(endpoint as 'shop_items', fixture.now), cooldownUntil: 0, source: 'network_fresh', stale: false, data: { items, pagination: { total: items.length } } };
 }
-beforeEach(() => { fixture.channel = 'shop'; fixture.view = 'card'; fixture.reset = false; fixture.response = null; fixture.owners = {}; });
+beforeEach(() => { fixture.channel = 'shop'; fixture.view = 'card'; fixture.source = 'cn'; fixture.reset = false; fixture.response = null; fixture.owners = {}; });
 describe('F-01 reset wording', () => {
   it('renders one reset notice and current periodic footer with no response', () => {
     fixture.channel = 'vegetable_price'; fixture.reset = true;
@@ -58,6 +69,33 @@ describe('F-02 catalog price and metadata', () => {
     expect(getItemDisplayPrice({ id: 1, price: 0, catalog_price: 540 })).toBe(0);
     expect(getItemDisplayPrice({ id: 1, price: '100', catalog_price: 540 })).toBe(100);
     for (const item of [{ id: 1 }, { id: 1, price: null }, { id: 1, price: '' }, { id: 1, price: ' ' }, { id: 1, price: 'NaN' }]) expect(getItemDisplayPrice(item)).toBeNull();
+  });
+  it('renders the shop multi-condition filter bar and item attribute chips only on the shop channel', () => {
+    fixture.channel = 'shop';
+    fixture.response = response('shop_items', [{
+      id: 'item-1',
+      item_name: '冬日雪宴发饰',
+      catalog_category: '服饰',
+      catalog_subcategory: '饰品',
+      catalog_item_type: '头饰',
+      catalog_colors: '|蓝色|粉色|',
+      catalog_materials: '|布艺|',
+      catalog_style: '浪漫',
+      catalog_quality: '紫色',
+    }]);
+    const shopHtml = renderToStaticMarkup(createElement(AggregatorPage));
+    expect(shopHtml).toContain('data-testid="aggregator-shop-filter-bar"');
+    expect(shopHtml).toContain('aggregator.catalogCategory.clothing');
+    expect(shopHtml).toContain('data-shop-item-attrs="true"');
+    expect(shopHtml).toContain('aggregator.catalogColor.blue');
+    expect(shopHtml).toContain('aggregator.catalogColor.pink');
+    expect(shopHtml).toContain('aggregator.catalogMaterial.fabric');
+    expect(shopHtml).toContain('aggregator.catalogStyle.romantic');
+
+    fixture.channel = 'wanted';
+    fixture.response = response('wanted_items', [{ id: 'w-1', item_name: '求购木材' }]);
+    const wantedHtml = renderToStaticMarkup(createElement(AggregatorPage));
+    expect(wantedHtml).not.toContain('data-testid="aggregator-shop-filter-bar"');
   });
 });
 describe('F-03 player grouping retains all original interactions', () => {
@@ -107,6 +145,38 @@ describe('F-05 scoped theme contrast', () => {
     const html = renderToStaticMarkup(createElement(AggregatorPage));
     expect(html).toContain('aggregator-primary');
     expect(html).not.toContain('!bg-accent !text-on-accent');
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('data-testid="aggregator-tab-rail"');
+    expect(html).toContain('aggregator.channels.featured_flower');
+    expect(html).toContain('aggregator.openSite');
+    fixture.source = 'gameta_asia';
+    fixture.response = response('shop_items', [
+      { id: 'glenn-cat-30161', item_name: '苹果', price: 120, item_count: 14, gameta_catalog_item: true },
+    ]);
+    try {
+      const externalHtml = renderToStaticMarkup(createElement(AggregatorPage));
+      expect(externalHtml).not.toContain('aggregator.openSite');
+      expect(externalHtml).not.toContain('aggregator.channels.featured_flower');
+      expect(externalHtml).not.toContain('06:00 ·');
+      expect(externalHtml).toContain('aggregator.publishExternalHint');
+      expect(externalHtml).toContain('aggregator.catalogPlanets');
+      expect(externalHtml).toContain('aggregator.catalogSelectHint');
+      expect(externalHtml).not.toContain('aggregator.noCode');
+
+      fixture.channel = 'vegetable_price';
+      fixture.response = response('vegetable_prices', [
+        { id: 'gm-p1', star_code: 'AA11BB22', crops_data: '番茄:45' },
+      ]);
+      const externalVegHtml = renderToStaticMarkup(createElement(AggregatorPage));
+      expect(externalVegHtml).not.toContain('aggregator.reportRiskBannerTitle');
+      fixture.source = 'cn';
+      const cnVegHtml = renderToStaticMarkup(createElement(AggregatorPage));
+      expect(cnVegHtml).toContain('aggregator.reportRiskBannerTitle');
+    } finally {
+      fixture.channel = 'shop';
+      fixture.source = 'cn';
+      fixture.response = null;
+    }
   });
   it.each(['quece', 'petit', 'starlight', 'sakura', 'terracotta', 'violet', 'twilight', 'crimson'])('meets 4.5 for light %s fill/hover and accent text on all light surfaces', name => {
     const mode = read('light'), accent = read(`accents/${name}`), primary = rgb(mode.text.primary), hover = rgb(accent.hover);

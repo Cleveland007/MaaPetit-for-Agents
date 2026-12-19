@@ -107,6 +107,7 @@ export function DesktopAppShell({
     backStack,
     popBackEntry,
     clearBackStack,
+    sidebarCollapsed,
   } = useShell();
 
   const dialogueHotkey =
@@ -265,9 +266,12 @@ export function DesktopAppShell({
       />
 
       <div className="relative z-10 flex-1 min-h-0 w-full overflow-hidden">
-        <div className="h-full min-w-0 flex flex-col min-h-0">
-          <div className="flex-1 min-h-0 flex relative overflow-hidden">
-            <DesktopSidebar />
+        <div
+          className="mp-nav-shell h-full min-w-0 flex min-h-0"
+          data-nav-collapsed={sidebarCollapsed ? 'true' : 'false'}
+        >
+          <DesktopSidebar />
+          <div className="flex-1 min-w-0 flex flex-col min-h-0">
             <main ref={mainRef} className="flex-1 min-w-0 flex flex-col bg-bg-canvas overflow-hidden relative">
               {renderMainRoute()}
               <Suspense fallback={currentPage === 'crop' ? loadingFallback : null}>
@@ -413,9 +417,8 @@ export function DesktopAppShell({
                 {visitedWorkbenches.album && <PhotoAlbumPage open={currentPage === 'album'} />}
               </Suspense>
             </main>
+            <StatusBar />
           </div>
-
-          <StatusBar />
         </div>
       </div>
 

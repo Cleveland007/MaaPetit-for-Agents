@@ -10,6 +10,8 @@
 
 pub(super) mod debug;
 pub(super) mod fishing;
+#[cfg(windows)]
+pub(in crate::commands) mod z_order;
 
 pub(crate) fn close(app: &AppHandle) {
     destroy_fishing_overlay(app);
@@ -21,11 +23,12 @@ use fishing::window::destroy_overlay as destroy_fishing_overlay;
 use serde::Serialize;
 use tauri::{AppHandle, PhysicalSize, WebviewWindow};
 use win32_overlay::{
-    cursor_in_header, cursor_in_window, is_alt_pressed, probe_game_window, window_rect,
-    work_area_for_window,
+    cursor_in_header, cursor_in_island_orb, cursor_in_window,
+    desktop_work_area_preferring_non_game, is_alt_pressed, probe_game_window, window_rect,
+    work_area_for_point, work_area_for_window,
 };
-use HitArea::{Header, Log};
-use OverlayAnchor::{GameActive, GameMinimized, GameNotReady, NoGameWindow};
+use HitArea::{Header, Island, IslandOrb, Log};
+use OverlayAnchor::{DesktopFree, GameActive, GameMinimized, GameNotReady, NoGameWindow};
 
 const OVERLAY_ANCHOR_MARGIN_LOGICAL: f64 = 12.0;
 const MIN_OVERLAY_FIT_SCALE: f64 = 0.35;
@@ -481,16 +484,28 @@ enum OverlayAnchor {
     GameMinimized(ScreenRect),
     GameNotReady(ScreenRect),
     NoGameWindow(ScreenRect),
+    DesktopFree {
+        work_area: ScreenRect,
+        game_foreground_rect: Option<ScreenRect>,
+    },
 }
 
 impl OverlayAnchor {
     fn rect(self) -> ScreenRect {
         match self {
-            GameActive(rect) | GameMinimized(rect) | GameNotReady(rect) | NoGameWindow(rect) => {
-                rect
-            }
+            GameActive(rect)
+            | GameMinimized(rect)
+            | GameNotReady(rect)
+            | NoGameWindow(rect)
+            | DesktopFree {
+                work_area: rect, ..
+            } => rect,
         }
     }
+}
+
+fn rects_overlap(a: ScreenRect, b: ScreenRect) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
 fn resolve_overlay_anchor(window: Option<&WebviewWindow>) -> OverlayAnchor {
@@ -507,12 +522,38 @@ fn resolve_overlay_anchor(window: Option<&WebviewWindow>) -> OverlayAnchor {
     NoGameWindow(work_area_for_window(window))
 }
 
+/// 电脑桌面自由放置模式的锚点解析：
+/// - 若存在已保存的桌面自定义绝对坐标（或刚结束拖动时的落点），使用该点所属（或最近）显示器的工作区；
+/// - 否则使用桌面工作区（多屏下优先选择非游戏窗口所在的副屏工作区）；
+/// - 同时记录游戏窗口处于前台时的客户区矩形，便于在不重叠时常驻、重叠前台游戏画面时自动避让隐藏。
+fn resolve_desktop_overlay_anchor(
+    window: Option<&WebviewWindow>,
+    custom_point: Option<(i32, i32)>,
+) -> OverlayAnchor {
+    let game = probe_game_window();
+    let game_foreground_rect = game
+        .as_ref()
+        .filter(|g| !g.minimized && g.is_foreground)
+        .and_then(|g| g.client_rect);
+    let game_hwnd = game.as_ref().and_then(|g| (g.hwnd != 0).then_some(g.hwnd));
+    let work_area = if let Some((px, py)) = custom_point {
+        work_area_for_point(px, py)
+    } else {
+        desktop_work_area_preferring_non_game(window, game_hwnd)
+    };
+    DesktopFree {
+        work_area,
+        game_foreground_rect,
+    }
+}
+
 fn anchor_to_debug_rect(anchor: OverlayAnchor) -> (ScreenRect, bool) {
     match anchor {
         GameActive(rect) => (rect, false),
         GameMinimized(work) => (work, true),
-        GameNotReady(work) => (work, false),
-        NoGameWindow(work) => (work, false),
+        GameNotReady(work) | NoGameWindow(work) | DesktopFree { work_area: work, .. } => {
+            (work, false)
+        }
     }
 }
 
@@ -530,9 +571,59 @@ fn window_origin_px(window: &WebviewWindow) -> Result<(i32, i32), String> {
     Ok((outer.x, outer.y))
 }
 
+#[cfg(any(windows, test))]
+fn matches_game_window(class_name: &str, title: &str) -> bool {
+    if !matches!(class_name, "UnityWndClass" | "UnrealWindow") {
+        return false;
+    }
+    let title = title.trim();
+    if title == "星布谷地" {
+        return true;
+    }
+    // 与 interface.json 的 Petit\s*Planet 一致，仅允许两个单词之间出现可选空白。
+    let Some((first, rest)) = title.split_at_checked("Petit".len()) else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("Petit") && rest.trim_start().eq_ignore_ascii_case("Planet")
+}
+
+#[cfg(test)]
+mod game_window_tests {
+    use super::matches_game_window;
+
+    #[test]
+    fn accepts_domestic_and_international_game_titles() {
+        for class in ["UnityWndClass", "UnrealWindow"] {
+            for title in [
+                "星布谷地",
+                "PetitPlanet",
+                "Petit Planet",
+                "  PETIT \t planet  ",
+                "petitplanet",
+            ] {
+                assert!(matches_game_window(class, title), "{class}: {title:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_windows_and_partial_titles() {
+        assert!(!matches_game_window("OtherWindow", "PetitPlanet"));
+        for title in [
+            "",
+            "Petit",
+            "PetitPlanet Launcher",
+            "Pe titPlanet",
+            "星布谷地启动器",
+        ] {
+            assert!(!matches_game_window("UnityWndClass", title), "{title:?}");
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win32_overlay {
-    use super::ScreenRect;
+    use super::{matches_game_window, ScreenRect};
     use std::ffi::c_void;
     use tauri::WebviewWindow;
 
@@ -603,7 +694,15 @@ mod win32_overlay {
             f_win_ini: u32,
         ) -> i32;
         fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
+        fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
+        fn EnumDisplayMonitors(
+            hdc: *mut c_void,
+            lprc_clip: *const Rect,
+            lpfn_enum: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut Rect, isize) -> i32,
+            dw_data: isize,
+        ) -> i32;
         fn GetMonitorInfoW(hmonitor: *mut c_void, lpmi: *mut MonitorInfo) -> i32;
+        fn GetForegroundWindow() -> *mut c_void;
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
         fn SetThreadDpiAwarenessContext(dpi_context: isize) -> isize;
     }
@@ -631,20 +730,8 @@ mod win32_overlay {
     pub struct GameWindowAnchor {
         pub hwnd: usize,
         pub minimized: bool,
+        pub is_foreground: bool,
         pub client_rect: Option<ScreenRect>,
-    }
-
-    fn matches_game_window(class_name: &str, title: &str) -> bool {
-        if class_name != "UnityWndClass" && class_name != "UnrealWindow" {
-            return false;
-        }
-        let trimmed = title.trim();
-        if trimmed == "星布谷地" {
-            return true;
-        }
-        let words: Vec<_> = trimmed.split_whitespace().collect();
-        let compact = words.join(" ");
-        compact.eq_ignore_ascii_case("Petit Planet")
     }
 
     unsafe extern "system" fn find_game_window_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
@@ -703,6 +790,7 @@ mod win32_overlay {
         *out = Some(GameWindowAnchor {
             hwnd: hwnd as usize,
             minimized,
+            is_foreground: GetForegroundWindow() == hwnd,
             client_rect,
         });
         0
@@ -748,6 +836,87 @@ mod win32_overlay {
         }
     }
 
+    fn monitor_work_area(hmon: *mut c_void) -> Option<ScreenRect> {
+        if hmon.is_null() {
+            return None;
+        }
+        let mut info = MonitorInfo::default();
+        let ok = unsafe { GetMonitorInfoW(hmon, &mut info) };
+        if ok != 0
+            && info.rc_work.right > info.rc_work.left
+            && info.rc_work.bottom > info.rc_work.top
+        {
+            Some(ScreenRect {
+                left: info.rc_work.left,
+                top: info.rc_work.top,
+                right: info.rc_work.right,
+                bottom: info.rc_work.bottom,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// 返回包含物理坐标 `(x, y)` 的显示器工作区；若该副屏已拔除，自动回退到最近的可用显示器。
+    pub(super) fn work_area_for_point(x: i32, y: i32) -> ScreenRect {
+        let _dpi = PerMonitorDpiGuard::enter();
+        let hmon = unsafe { MonitorFromPoint(Point { x, y }, MONITOR_DEFAULTTONEAREST) };
+        monitor_work_area(hmon).unwrap_or_else(primary_work_area)
+    }
+
+    struct NonGameMonitorSearch {
+        game_monitor: *mut c_void,
+        found_work_area: Option<ScreenRect>,
+    }
+
+    unsafe extern "system" fn find_non_game_monitor_cb(
+        hmon: *mut c_void,
+        _hdc: *mut c_void,
+        _lprc: *mut Rect,
+        lparam: isize,
+    ) -> i32 {
+        if hmon.is_null() || lparam == 0 {
+            return 1;
+        }
+        let state = &mut *(lparam as *mut NonGameMonitorSearch);
+        if hmon != state.game_monitor {
+            if let Some(work) = monitor_work_area(hmon) {
+                state.found_work_area = Some(work);
+                return 0;
+            }
+        }
+        1
+    }
+
+    /// 电脑桌面预设定位：多屏且检测到游戏窗口时，优先返回非游戏所在显示器的工作区；否则回退到当前/主显示器工作区。
+    pub(super) fn desktop_work_area_preferring_non_game(
+        window: Option<&WebviewWindow>,
+        game_hwnd: Option<usize>,
+    ) -> ScreenRect {
+        if let Some(gh) = game_hwnd.filter(|&h| h != 0) {
+            let _dpi = PerMonitorDpiGuard::enter();
+            let game_mon = unsafe { MonitorFromWindow(gh as *mut c_void, MONITOR_DEFAULTTONEAREST) };
+            if !game_mon.is_null() {
+                let mut search = NonGameMonitorSearch {
+                    game_monitor: game_mon,
+                    found_work_area: None,
+                };
+                unsafe {
+                    EnumDisplayMonitors(
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        find_non_game_monitor_cb,
+                        (&mut search as *mut NonGameMonitorSearch) as isize,
+                    );
+                }
+                if let Some(work) = search.found_work_area {
+                    return work;
+                }
+            }
+        }
+        work_area_for_window(window)
+    }
+
     /// 优先返回悬浮窗当前所在显示器的工作区，兼容多屏异 DPI 下拖动或无游戏窗口时的正确边界。
     pub(super) fn work_area_for_window(window: Option<&WebviewWindow>) -> ScreenRect {
         if let Some(win) = window {
@@ -755,20 +924,8 @@ mod win32_overlay {
             if let Ok(raw_hwnd) = win.hwnd() {
                 if !raw_hwnd.0.is_null() {
                     let hmon = unsafe { MonitorFromWindow(raw_hwnd.0, MONITOR_DEFAULTTONEAREST) };
-                    if !hmon.is_null() {
-                        let mut info = MonitorInfo::default();
-                        let ok = unsafe { GetMonitorInfoW(hmon, &mut info) };
-                        if ok != 0
-                            && info.rc_work.right > info.rc_work.left
-                            && info.rc_work.bottom > info.rc_work.top
-                        {
-                            return ScreenRect {
-                                left: info.rc_work.left,
-                                top: info.rc_work.top,
-                                right: info.rc_work.right,
-                                bottom: info.rc_work.bottom,
-                            };
-                        }
+                    if let Some(work) = monitor_work_area(hmon) {
+                        return work;
                     }
                 }
             }
@@ -856,6 +1013,33 @@ mod win32_overlay {
         pt.x >= rect.left && pt.x <= rect.right && pt.y >= rect.top && pt.y <= header_bottom
     }
 
+    pub(super) fn cursor_in_island_orb(
+        window: &WebviewWindow,
+        orb_size_px: i32,
+        content_width_px: i32,
+        align: super::OrbAlign,
+    ) -> bool {
+        let _dpi = PerMonitorDpiGuard::enter();
+        let Some(rect) = window_rect(window) else {
+            return false;
+        };
+        let mut pt = Point::default();
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return false;
+        }
+        let orb = orb_size_px.max(1).min(rect.width());
+        let effective_w = content_width_px.max(orb).min(rect.width());
+        let (orb_left, orb_right) = match align {
+            super::OrbAlign::Left => (rect.left, rect.left + orb),
+            super::OrbAlign::Right => (rect.left + effective_w - orb, rect.left + effective_w),
+            super::OrbAlign::Center => {
+                let left = rect.left + (effective_w - orb) / 2;
+                (left, left + orb)
+            }
+        };
+        pt.x >= orb_left && pt.x <= orb_right && pt.y >= rect.top && pt.y <= rect.bottom
+    }
+
     pub(super) fn is_alt_pressed() -> bool {
         unsafe { (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0 }
     }
@@ -877,12 +1061,30 @@ mod win32_overlay {
     use tauri::WebviewWindow;
 
     pub struct GameWindowAnchor {
+        pub hwnd: usize,
         pub minimized: bool,
+        pub is_foreground: bool,
         pub client_rect: Option<ScreenRect>,
     }
 
     pub(super) fn probe_game_window() -> Option<GameWindowAnchor> {
         None
+    }
+
+    pub(super) fn work_area_for_point(_x: i32, _y: i32) -> ScreenRect {
+        ScreenRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        }
+    }
+
+    pub(super) fn desktop_work_area_preferring_non_game(
+        window: Option<&WebviewWindow>,
+        _game_hwnd: Option<usize>,
+    ) -> ScreenRect {
+        work_area_for_window(window)
     }
 
     pub(super) fn work_area_for_window(window: Option<&WebviewWindow>) -> ScreenRect {
@@ -937,6 +1139,15 @@ mod win32_overlay {
         true
     }
 
+    pub(super) fn cursor_in_island_orb(
+        _window: &WebviewWindow,
+        _orb_size_px: i32,
+        _content_width_px: i32,
+        _align: super::OrbAlign,
+    ) -> bool {
+        true
+    }
+
     pub(super) fn is_alt_pressed() -> bool {
         false
     }
@@ -959,11 +1170,22 @@ fn mouse_guard_armed() -> bool {
     }
 }
 
-/// Alt unlocks the debug log for scrolling. The fishing HUD never intercepts
-/// input below its header, even with Alt held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OrbAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Alt unlocks the debug log for scrolling. The classic fishing HUD never intercepts
+/// input below its header, even with Alt held. Dynamic Island mode allows full-card
+/// hover/click/scroll interaction whenever unlocked and `mouse_guard` is not armed;
+/// in dot-orb mode (`IslandOrb`) only the 48px orb sub-rect (44px orb + 2px margin) is interactive.
 enum HitArea {
     Header,
     Log,
+    Island,
+    IslandOrb(i32, i32, OrbAlign),
 }
 
 impl HitArea {
@@ -982,6 +1204,11 @@ impl HitArea {
                     Log => {
                         (is_alt_pressed() && cursor_in_window(window))
                             || (!locked && cursor_in_header(window, header))
+                    }
+                    Island => (!locked || is_alt_pressed()) && cursor_in_window(window),
+                    IslandOrb(orb_px, content_w_px, align) => {
+                        (!locked || is_alt_pressed())
+                            && cursor_in_island_orb(window, orb_px, content_w_px, align)
                     }
                 });
         let ignore = !interactive;
@@ -1009,12 +1236,30 @@ impl Measurement {
         header: Option<f64>,
         ratio: Option<f64>,
     ) -> Self {
+        Self::read_with_anchor(
+            window,
+            resolve_overlay_anchor(window).rect(),
+            width,
+            height,
+            header,
+            ratio,
+        )
+    }
+
+    fn read_with_anchor(
+        window: Option<&WebviewWindow>,
+        anchor: ScreenRect,
+        width: f64,
+        height: f64,
+        header: Option<f64>,
+        ratio: Option<f64>,
+    ) -> Self {
         Self {
             scale: window
                 .and_then(|w| w.scale_factor().ok())
                 .map(sanitize_scale)
                 .unwrap_or(1.0),
-            anchor: resolve_overlay_anchor(window).rect(),
+            anchor,
             width,
             height,
             header,

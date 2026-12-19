@@ -33,6 +33,41 @@ class TestMacInput(TestCase):
         self.controller = MacController(self.inner)
         self.input = MacForegroundInput(self.controller, lambda: False)
 
+    def test_cursor_click_uses_command_then_releases_it(self):
+        from maapetit.agent.daily.runtime import Runtime
+        from maapetit.agent.game_keys import GameKeys
+
+        self.controller.frame_size = (1280, 720)
+        rt = Runtime.__new__(Runtime)
+        rt.controller = self.controller
+        rt.allow_background = False
+        rt.game_keys = GameKeys()
+        events = mock.Mock()
+        with (
+            mock.patch.object(rt, "_foreground_guard"),
+            mock.patch.object(rt, "sleep"),
+            mock.patch.object(pointer, "key", events.key),
+            mock.patch.object(pointer, "move", return_value=True),
+            mock.patch.object(pointer, "button", events.button),
+        ):
+            for click in (rt.click, self.input.click_window_pos):
+                events.reset_mock()
+                self.assertTrue(click(120, 32, hold_alt=True))
+                self.assertEqual(events.mock_calls, [
+                    mock.call.key(55, True), mock.call.button(0, True),
+                    mock.call.button(0, False), mock.call.key(55, False),
+                ])
+            events.reset_mock()
+            rt.sleep.side_effect = TaskStopped("cancel")
+            with self.assertRaises(TaskStopped):
+                rt.click(120, 32, hold_alt=True)
+            self.assertEqual(events.mock_calls, [mock.call.key(55, True), mock.call.key(55, False)])
+            self.assertFalse(self.controller.held)
+            self.assertEqual(self.controller.cursor_modifier(0x11), 0x11)
+            self.controller.post_key_down(0x12)
+            self.controller.post_key_up(0x12)
+            events.key.assert_called_with(58, False)
+
     def test_repeated_scene_press_release_never_moves_cursor(self):
         with mock.patch.object(pointer, "button", return_value=True) as send, mock.patch.object(pointer, "move") as move:
             for _ in range(2):
@@ -324,6 +359,62 @@ class TestMacFocus(TestCase):
         self.assertTrue(ok)
         self.assertEqual(guarded, [True])
         self.assertEqual(clicked, [(120, 210)])
+
+    def test_foreground_ignores_same_process_traffic_light_chrome_overlay(self):
+        from maapetit.agent.mac import window as mac_window
+
+        game_info = {
+            "kCGWindowOwnerPID": 42,
+            "kCGWindowLayer": 0,
+            "kCGWindowIsOnscreen": True,
+            "kCGWindowBounds": {"X": 373.0, "Y": 181.0, "Width": 1280.0, "Height": 752.0},
+        }
+        chrome_child = {
+            "kCGWindowNumber": 901,
+            "kCGWindowOwnerPID": 42,
+            "kCGWindowLayer": 0,
+            "kCGWindowName": "Window",
+            "kCGWindowBounds": {"X": 379.0, "Y": 187.0, "Width": 66.0, "Height": 20.0},
+        }
+        sibling_dialog = {
+            "kCGWindowNumber": 902,
+            "kCGWindowOwnerPID": 42,
+            "kCGWindowLayer": 0,
+            "kCGWindowName": "Launcher",
+            "kCGWindowBounds": {"X": 400.0, "Y": 220.0, "Width": 400.0, "Height": 300.0},
+        }
+        other_app = {
+            "kCGWindowNumber": 903,
+            "kCGWindowOwnerPID": 99,
+            "kCGWindowLayer": 0,
+            "kCGWindowBounds": {"X": 379.0, "Y": 187.0, "Width": 66.0, "Height": 20.0},
+        }
+        elevated_child = {
+            "kCGWindowNumber": 904,
+            "kCGWindowOwnerPID": 42,
+            "kCGWindowLayer": 3,
+            "kCGWindowBounds": {"X": 379.0, "Y": 187.0, "Width": 66.0, "Height": 20.0},
+        }
+        with mock.patch("maapetit.agent.mac.window.frontmost_pid", return_value=42), \
+             mock.patch("maapetit.agent.mac.window.window_info", return_value=game_info):
+            with mock.patch("maapetit.agent.mac.window.windows_above", return_value=[chrome_child]):
+                self.assertTrue(mac_window.foreground(791))
+            with mock.patch("maapetit.agent.mac.window.windows_above", return_value=[chrome_child, sibling_dialog]):
+                self.assertFalse(mac_window.foreground(791))
+            with mock.patch("maapetit.agent.mac.window.windows_above", return_value=[other_app]):
+                self.assertFalse(mac_window.foreground(791))
+            with mock.patch("maapetit.agent.mac.window.windows_above", return_value=[elevated_child]):
+                self.assertFalse(mac_window.foreground(791))
+
+        # Missing or empty owner bounds must fail closed rather than ignoring overlays.
+        for bad_bounds in (None, {}, {"X": 0.0, "Y": 0.0, "Width": 0.0, "Height": 752.0}):
+            bad_info = {"kCGWindowOwnerPID": 42, "kCGWindowLayer": 0, "kCGWindowIsOnscreen": True}
+            if bad_bounds is not None:
+                bad_info["kCGWindowBounds"] = bad_bounds
+            with mock.patch("maapetit.agent.mac.window.frontmost_pid", return_value=42), \
+                 mock.patch("maapetit.agent.mac.window.window_info", return_value=bad_info), \
+                 mock.patch("maapetit.agent.mac.window.windows_above", return_value=[chrome_child]):
+                self.assertFalse(mac_window.foreground(791))
 
 
 if __name__ == "__main__":

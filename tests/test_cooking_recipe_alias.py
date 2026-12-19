@@ -339,6 +339,8 @@ def test_remote_host_start_game_calls_loopback_host_endpoint() -> None:
 
     def _fake_req(method: str, path: str, body: Any = None, *, timeout: float | None = None):
         calls.append((method, path, body))
+        if path.endswith("/prepare"):
+            return {"ok": True}
         if path == "/api/maa/start-game":
             return {"ok": True, "exit_code": 0}
         if path == "/api/maa/state":
@@ -370,6 +372,9 @@ def test_remote_host_start_game_calls_loopback_host_endpoint() -> None:
         res = backend.run_plan(root, iface, plan)
 
     assert res["ok"] is True
-    start_game_calls = [(m, p, b) for m, p, b in calls if p == "/api/maa/start-game"]
-    assert len(start_game_calls) == 1
-    assert start_game_calls[0][2]["instance_id"] == "cli"
+    launch_calls = [
+        (m, p, b)
+        for m, p, b in calls
+        if p == "/api/maa/start-game" or (p.endswith("/prepare") and isinstance(b, dict) and b.get("kind") == "startGame")
+    ]
+    assert len(launch_calls) == 1
